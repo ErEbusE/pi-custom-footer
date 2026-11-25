@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
 	cloneDefaultConfig,
 	loadCustomFooterConfig,
+	patchUserFooterConfig,
 	saveUserFooterConfig,
 } from "../src/config.ts";
 
@@ -50,6 +51,7 @@ test("loadCustomFooterConfig merges user and project configs and reports warning
 		assert.equal(loaded.config.builtIn.input, true);
 		assert.deepEqual(loaded.config.statusRoutes["output-speed"], { slot: "stats", order: 100 });
 		assert.deepEqual(loaded.config.statusRoutes["codex-compact"], { slot: "stats", order: 90 });
+		assert.equal(loaded.projectConfigExists, true);
 		assert.equal(loaded.warnings.length, 1);
 		assert.ok(loaded.warnings[0].includes("defaultStatusSlot"));
 	} finally {
@@ -70,6 +72,45 @@ test("saveUserFooterConfig round-trips configuration", () => {
 		assert.equal(savedPath, reloaded.userConfigPath);
 		assert.equal(reloaded.warnings.length, 0);
 		assert.deepEqual(reloaded.config, cfg);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("patchUserFooterConfig preserves unknown keys and refuses to overwrite broken JSON", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-patch-"));
+	try {
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const cfgPath = join(agentDir, "custom-footer.json");
+
+		writeFileSync(
+			cfgPath,
+			JSON.stringify({ customNote: "keep-me", statusRoutes: { existing: { slot: "top" } } }),
+		);
+		const okRes = patchUserFooterConfig(
+			(raw) => {
+				raw.defaultStatusSlot = "stats";
+			},
+			{ agentDir },
+		);
+		assert.equal(okRes.ok, true);
+		const updated = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+		assert.equal(updated.customNote, "keep-me");
+		assert.equal(updated.defaultStatusSlot, "stats");
+		assert.equal("builtIn" in updated, false);
+
+		// Broken JSON must not be clobbered
+		const brokenRaw = "{ broken json, }";
+		writeFileSync(cfgPath, brokenRaw);
+		const badRes = patchUserFooterConfig(
+			(raw) => {
+				raw.defaultStatusSlot = "status";
+			},
+			{ agentDir },
+		);
+		assert.equal(badRes.ok, false);
+		assert.equal(readFileSync(cfgPath, "utf8"), brokenRaw);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

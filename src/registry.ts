@@ -29,13 +29,16 @@ export const CUSTOM_FOOTER_EVENTS = {
 	discover: "custom-footer:discover",
 } as const;
 
-const VALID_SLOTS = new Set<FooterSlot>(["stats", "right", "top", "status", "hidden"]);
+export const FOOTER_SLOTS = ["stats", "right", "top", "status", "hidden"] as const;
+
+const VALID_SLOTS = new Set<FooterSlot>(FOOTER_SLOTS);
+
+export function isValidSlot(slot: unknown): slot is FooterSlot {
+	return typeof slot === "string" && VALID_SLOTS.has(slot as FooterSlot);
+}
 
 export function normalizeSlot(slot: unknown, fallback: FooterSlot = "stats"): FooterSlot {
-	if (typeof slot === "string" && VALID_SLOTS.has(slot as FooterSlot)) {
-		return slot as FooterSlot;
-	}
-	return fallback;
+	return isValidSlot(slot) ? slot : fallback;
 }
 
 function normalizeColor(color: unknown, fallback: FooterColor = "auto"): FooterColor {
@@ -49,8 +52,29 @@ function normalizeOrder(order: unknown, fallback = 100): number {
 	return typeof order === "number" && Number.isFinite(order) ? order : fallback;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type StoredItem = {
+	item: ResolvedFooterItem;
+	generation: number;
+};
+
+type StoredRoute = {
+	route: StatusRouteConfig;
+	generation: number;
+};
+
+type PendingRegistration = {
+	registration: FooterItemRegistration;
+	token: symbol;
+	disposed: boolean;
+	liveDispose?: () => void;
+};
+
 type PendingQueue = {
-	registrations: FooterItemRegistration[];
+	registrations: PendingRegistration[];
 };
 
 function getPendingQueue(): PendingQueue {
@@ -66,9 +90,11 @@ function getPendingQueue(): PendingQueue {
 
 export class FooterRegistry implements CustomFooterApi {
 	readonly version = 1 as const;
-	private readonly items = new Map<string, ResolvedFooterItem>();
+	private readonly items = new Map<string, StoredItem>();
+	private readonly statusRoutes = new Map<string, StoredRoute>();
 	private readonly listeners = new Set<() => void>();
 	private nextSeq = 1;
+	private nextGeneration = 1;
 
 	register(registration: FooterItemRegistration): () => void {
 		if (!registration || typeof registration.id !== "string" || registration.id.trim().length === 0) {
@@ -76,7 +102,8 @@ export class FooterRegistry implements CustomFooterApi {
 		}
 		const id = registration.id.trim();
 		const existing = this.items.get(id);
-		const seq = existing ? existing.seq : this.nextSeq++;
+		const seq = existing ? existing.item.seq : this.nextSeq++;
+		const generation = this.nextGeneration++;
 
 		const resolved: ResolvedFooterItem = {
 			id,
@@ -100,12 +127,12 @@ export class FooterRegistry implements CustomFooterApi {
 					: undefined,
 		};
 
-		this.items.set(id, resolved);
+		this.items.set(id, { item: resolved, generation });
 		this.notify();
 
 		return () => {
 			const current = this.items.get(id);
-			if (current && current.seq === seq) {
+			if (current && current.generation === generation) {
 				this.unregister(id);
 			}
 		};
@@ -115,39 +142,62 @@ export class FooterRegistry implements CustomFooterApi {
 		idOrPatch: string | FooterItemUpdate,
 		maybePatch?: Omit<FooterItemUpdate, "id">,
 	): boolean {
-		const patch: FooterItemUpdate =
+		const rawPatch: unknown =
 			typeof idOrPatch === "string"
-				? { ...(maybePatch ?? {}), id: idOrPatch }
+				? { ...(isRecord(maybePatch) ? maybePatch : {}), id: idOrPatch }
 				: idOrPatch;
 
-		if (!patch || typeof patch.id !== "string" || patch.id.trim().length === 0) {
+		if (!isRecord(rawPatch) || typeof rawPatch.id !== "string" || rawPatch.id.trim().length === 0) {
 			return false;
 		}
+		const patch = rawPatch as FooterItemUpdate & Record<string, unknown>;
 		const id = patch.id.trim();
-		const existing = this.items.get(id);
-		if (!existing) return false;
+		const stored = this.items.get(id);
+		if (!stored) return false;
+
+		const existing = stored.item;
+
+		let statusKey = existing.statusKey;
+		if ("statusKey" in patch) {
+			if (patch.statusKey === undefined) statusKey = undefined;
+			else if (typeof patch.statusKey === "string") statusKey = patch.statusKey.trim() || undefined;
+		}
+
+		let text = existing.text;
+		if ("text" in patch) {
+			if (patch.text === undefined) text = undefined;
+			else if (typeof patch.text === "string") text = patch.text;
+		}
+
+		let render = existing.render;
+		if ("render" in patch) {
+			if (patch.render === undefined) render = undefined;
+			else if (typeof patch.render === "function") render = patch.render;
+		}
+
+		let source = existing.source;
+		if ("source" in patch) {
+			if (patch.source === undefined) source = undefined;
+			else if (typeof patch.source === "string") source = patch.source.trim() || undefined;
+		}
 
 		const updated: ResolvedFooterItem = {
 			...existing,
 			slot: patch.slot !== undefined ? normalizeSlot(patch.slot, existing.slot) : existing.slot,
-			statusKey:
-				patch.statusKey !== undefined
-					? patch.statusKey.trim() || undefined
-					: existing.statusKey,
+			statusKey,
 			order: patch.order !== undefined ? normalizeOrder(patch.order, existing.order) : existing.order,
-			text: patch.text !== undefined ? patch.text : existing.text,
-			render: patch.render !== undefined ? patch.render : existing.render,
+			text,
+			render,
 			color: patch.color !== undefined ? normalizeColor(patch.color, existing.color) : existing.color,
 			preserveAnsi:
-				patch.preserveAnsi !== undefined ? Boolean(patch.preserveAnsi) : existing.preserveAnsi,
-			prefix: patch.prefix !== undefined ? patch.prefix : existing.prefix,
-			suffix: patch.suffix !== undefined ? patch.suffix : existing.suffix,
-			visible: patch.visible !== undefined ? Boolean(patch.visible) : existing.visible,
-			source:
-				patch.source !== undefined ? patch.source.trim() || undefined : existing.source,
+				typeof patch.preserveAnsi === "boolean" ? patch.preserveAnsi : existing.preserveAnsi,
+			prefix: typeof patch.prefix === "string" ? patch.prefix : existing.prefix,
+			suffix: typeof patch.suffix === "string" ? patch.suffix : existing.suffix,
+			visible: typeof patch.visible === "boolean" ? patch.visible : existing.visible,
+			source,
 		};
 
-		this.items.set(id, updated);
+		this.items.set(id, { item: updated, generation: stored.generation });
 		this.notify();
 		return true;
 	}
@@ -163,8 +213,8 @@ export class FooterRegistry implements CustomFooterApi {
 		if (typeof source !== "string" || source.trim().length === 0) return 0;
 		const target = source.trim();
 		let removed = 0;
-		for (const [id, item] of this.items.entries()) {
-			if (item.source === target) {
+		for (const [id, stored] of Array.from(this.items.entries())) {
+			if (stored.item.source === target) {
 				this.items.delete(id);
 				removed++;
 			}
@@ -174,34 +224,71 @@ export class FooterRegistry implements CustomFooterApi {
 	}
 
 	routeStatus(statusKey: string, route: FooterSlot | StatusRouteConfig): () => void {
-		const key = statusKey.trim();
-		if (!key) {
+		if (typeof statusKey !== "string" || statusKey.trim().length === 0) {
 			throw new Error("routeStatus requires a non-empty statusKey");
 		}
-		const options: StatusRouteConfig = typeof route === "string" ? { slot: route } : route;
-		return this.register({
-			id: `status:${key}`,
-			statusKey: key,
-			slot: normalizeSlot(options.slot, "stats"),
-			order: options.order,
-			color: options.color,
-			preserveAnsi: options.preserveAnsi,
-			prefix: options.prefix,
-			suffix: options.suffix,
-		});
+		const key = statusKey.trim();
+		const options: StatusRouteConfig =
+			typeof route === "string"
+				? { slot: normalizeSlot(route, "stats") }
+				: isRecord(route)
+					? {
+							...(isValidSlot(route.slot) ? { slot: route.slot } : {}),
+							...(typeof route.order === "number" && Number.isFinite(route.order)
+								? { order: route.order }
+								: {}),
+							...(typeof route.color === "string" && route.color.trim().length > 0
+								? { color: route.color.trim() }
+								: {}),
+							...(typeof route.preserveAnsi === "boolean"
+								? { preserveAnsi: route.preserveAnsi }
+								: {}),
+							...(typeof route.prefix === "string" ? { prefix: route.prefix } : {}),
+							...(typeof route.suffix === "string" ? { suffix: route.suffix } : {}),
+						}
+					: { slot: "stats" };
+
+		if (options.slot === undefined) {
+			options.slot = "stats";
+		}
+
+		const generation = this.nextGeneration++;
+		this.statusRoutes.set(key, { route: options, generation });
+		this.notify();
+
+		return () => {
+			const current = this.statusRoutes.get(key);
+			if (current && current.generation === generation) {
+				this.statusRoutes.delete(key);
+				this.notify();
+			}
+		};
+	}
+
+	getStatusRoutes(): ReadonlyMap<string, StatusRouteConfig> {
+		const copy = new Map<string, StatusRouteConfig>();
+		for (const [key, stored] of this.statusRoutes.entries()) {
+			copy.set(key, { ...stored.route });
+		}
+		return copy;
 	}
 
 	getItems(): readonly ResolvedFooterItem[] {
-		return Array.from(this.items.values()).sort((a, b) => a.order - b.order || a.seq - b.seq);
+		return Array.from(this.items.values())
+			.map((stored) => stored.item)
+			.sort((a, b) => a.order - b.order || a.seq - b.seq)
+			.map((item) => Object.freeze({ ...item }));
 	}
 
 	get(id: string): ResolvedFooterItem | undefined {
-		return this.items.get(id);
+		const stored = this.items.get(id);
+		return stored ? Object.freeze({ ...stored.item }) : undefined;
 	}
 
 	clear(): void {
-		if (this.items.size === 0) return;
+		if (this.items.size === 0 && this.statusRoutes.size === 0) return;
 		this.items.clear();
+		this.statusRoutes.clear();
 		this.notify();
 	}
 
@@ -211,10 +298,11 @@ export class FooterRegistry implements CustomFooterApi {
 		const pending = queue.registrations.splice(0, queue.registrations.length);
 		let count = 0;
 		for (const entry of pending) {
-			if (entry && typeof entry.id === "string" && entry.id.trim().length > 0) {
-				this.register(entry);
-				count++;
-			}
+			if (!entry || entry.disposed) continue;
+			const reg = entry.registration;
+			if (!reg || typeof reg.id !== "string" || reg.id.trim().length === 0) continue;
+			entry.liveDispose = this.register(reg);
+			count++;
 		}
 		return count;
 	}
@@ -227,6 +315,23 @@ export class FooterRegistry implements CustomFooterApi {
 		this.listeners.add(listener);
 		return () => {
 			this.listeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Return a restricted public API surface that excludes internal mutation
+	 * methods such as `clear()` and `drainPending()`.
+	 */
+	getPublicApi(): CustomFooterApi {
+		return {
+			version: this.version,
+			register: (item) => this.register(item),
+			update: (idOrPatch, patch) => this.update(idOrPatch, patch),
+			unregister: (id) => this.unregister(id),
+			unregisterSource: (source) => this.unregisterSource(source),
+			routeStatus: (statusKey, route) => this.routeStatus(statusKey, route),
+			getItems: () => this.getItems(),
+			requestRender: () => this.requestRender(),
 		};
 	}
 
@@ -267,24 +372,44 @@ export function getCustomFooterApi(): CustomFooterApi | undefined {
  * queues into the shared pending queue drained when pi-custom-footer loads.
  */
 export function registerFooterItem(registration: FooterItemRegistration): () => void {
+	if (!registration || typeof registration.id !== "string" || registration.id.trim().length === 0) {
+		throw new Error("Footer item registration requires a non-empty string id");
+	}
+	const normalized: FooterItemRegistration = {
+		...registration,
+		id: registration.id.trim(),
+	};
+
 	const api = getCustomFooterApi();
 	if (api) {
-		return api.register(registration);
+		return api.register(normalized);
 	}
+
 	const queue = getPendingQueue();
-	const index = queue.registrations.findIndex((item) => item.id === registration.id);
+	const entry: PendingRegistration = {
+		registration: normalized,
+		token: Symbol(normalized.id),
+		disposed: false,
+	};
+
+	const index = queue.registrations.findIndex(
+		(item) => item.registration?.id === normalized.id,
+	);
 	if (index >= 0) {
-		queue.registrations[index] = registration;
+		queue.registrations[index].disposed = true;
+		queue.registrations[index] = entry;
 	} else {
-		queue.registrations.push(registration);
+		queue.registrations.push(entry);
 	}
+
 	return () => {
-		const active = getCustomFooterApi();
-		if (active) {
-			active.unregister(registration.id);
+		entry.disposed = true;
+		if (entry.liveDispose) {
+			entry.liveDispose();
+			entry.liveDispose = undefined;
 			return;
 		}
-		const pendingIndex = queue.registrations.indexOf(registration);
+		const pendingIndex = queue.registrations.findIndex((item) => item.token === entry.token);
 		if (pendingIndex >= 0) {
 			queue.registrations.splice(pendingIndex, 1);
 		}

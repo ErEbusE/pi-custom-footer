@@ -16,7 +16,7 @@ function resetGlobals() {
 	delete holder[CUSTOM_FOOTER_PENDING_SYMBOL];
 }
 
-test("FooterRegistry orders items by order then insertion sequence and supports upsert/unregister", () => {
+test("FooterRegistry orders items, isolates colliding disposers by generation, and freezes snapshots", () => {
 	const registry = new FooterRegistry();
 	const events: number[] = [];
 	registry.onChange(() => events.push(events.length + 1));
@@ -30,35 +30,82 @@ test("FooterRegistry orders items by order then insertion sequence and supports 
 		["b", "a", "c"],
 	);
 
-	// Upsert keeps original seq
-	registry.register({ id: "a", text: "A2", order: 20, source: "plugin-1" });
+	// Upsert keeps seq ordering, bumps generation so older disposer cannot remove replacement
+	const disposeA2 = registry.register({ id: "a", text: "A2", order: 20, source: "plugin-3" });
+	disposeA();
 	assert.equal(registry.get("a")?.text, "A2");
-	assert.deepEqual(
-		registry.getItems().map((item) => item.id),
-		["b", "a", "c"],
-	);
 
-	assert.equal(registry.update("b", { text: "B2", visible: false }), true);
-	assert.equal(registry.get("b")?.visible, false);
-	assert.equal(registry.update("missing", { text: "nope" }), false);
+	// Returned item snapshots are frozen and public API omits internal clear()
+	const snapshot = registry.get("a");
+	assert.ok(snapshot);
+	assert.throws(() => {
+		(snapshot as { text?: string }).text = "mutated";
+	});
+	const publicApi = registry.getPublicApi() as unknown as Record<string, unknown>;
+	assert.equal("clear" in publicApi, false);
 
-	assert.equal(registry.unregisterSource("plugin-1"), 2);
+	assert.equal(registry.unregisterSource("plugin-1"), 1); // only "c" remains on plugin-1
+	disposeA2();
+	assert.equal(registry.get("a"), undefined);
 	assert.deepEqual(
 		registry.getItems().map((item) => item.id),
 		["b"],
 	);
-
-	// Stale disposer from replaced/removed registration does not crash
-	disposeA();
-	assert.equal(registry.getItems().length, 1);
 	assert.ok(events.length >= 4);
 });
 
-test("registerFooterItem queues before custom-footer loads and drains cleanly once installed", () => {
+test("FooterRegistry.update ignores malformed payloads and can clear render/text", () => {
+	const registry = new FooterRegistry();
+	const renderer = () => "dyn";
+	registry.register({
+		id: "item",
+		statusKey: "k1",
+		source: "src1",
+		text: "fallback",
+		render: renderer,
+	});
+
+	assert.equal(
+		registry.update({
+			id: "item",
+			statusKey: 123 as unknown as string,
+			source: null as unknown as string,
+			prefix: 42 as unknown as string,
+			render: "not-a-fn" as unknown as () => string,
+		}),
+		true,
+	);
+	const afterBad = registry.get("item");
+	assert.equal(afterBad?.statusKey, "k1");
+	assert.equal(afterBad?.source, "src1");
+	assert.equal(afterBad?.prefix, "");
+	assert.equal(afterBad?.render, renderer);
+
+	registry.update({ id: "item", render: undefined, text: undefined });
+	const afterClear = registry.get("item");
+	assert.equal(afterClear?.render, undefined);
+	assert.equal(afterClear?.text, undefined);
+	assert.equal(registry.update("missing", { text: "nope" }), false);
+});
+
+test("FooterRegistry.routeStatus stores routes separately without colliding with items", () => {
+	const registry = new FooterRegistry();
+	registry.register({ id: "status:foo", text: "unrelated-item", slot: "top" });
+	const unroute = registry.routeStatus("foo", { slot: "right", order: 5 });
+
+	assert.equal(registry.get("status:foo")?.text, "unrelated-item");
+	assert.equal(registry.getStatusRoutes().get("foo")?.slot, "right");
+
+	unroute();
+	assert.equal(registry.getStatusRoutes().get("foo"), undefined);
+	assert.equal(registry.get("status:foo")?.text, "unrelated-item");
+});
+
+test("registerFooterItem queues before load and stale queued disposer cannot remove later replacement", () => {
 	resetGlobals();
 	try {
-		const cancel = registerFooterItem({
-			id: "early-plugin",
+		const cancelEarly = registerFooterItem({
+			id: " early-plugin ",
 			statusKey: "early-key",
 			slot: "stats",
 			order: 50,
@@ -66,17 +113,16 @@ test("registerFooterItem queues before custom-footer loads and drains cleanly on
 		assert.equal(getCustomFooterApi(), undefined);
 
 		const registry = new FooterRegistry();
-		installGlobalFooterApi(registry);
-		const drained = registry.drainPending();
-		assert.equal(drained, 1);
-		assert.equal(getCustomFooterApi(), registry);
+		installGlobalFooterApi(registry.getPublicApi());
+		assert.equal(registry.drainPending(), 1);
 		assert.equal(registry.get("early-plugin")?.statusKey, "early-key");
 
-		// Disposer obtained before load still unregisters from live registry
-		cancel();
-		assert.equal(registry.get("early-plugin"), undefined);
+		// Simulate another plugin replacing the same ID after drain
+		registry.register({ id: "early-plugin", text: "replaced" });
+		cancelEarly();
+		assert.equal(registry.get("early-plugin")?.text, "replaced");
 
-		uninstallGlobalFooterApi(registry);
+		uninstallGlobalFooterApi();
 		assert.equal(getCustomFooterApi(), undefined);
 	} finally {
 		resetGlobals();

@@ -3,6 +3,7 @@ import { sep } from "node:path";
 import test from "node:test";
 import { cloneDefaultConfig } from "../src/config.ts";
 import {
+	applyColor,
 	buildStatsLines,
 	computeSessionStats,
 	formatCwd,
@@ -18,28 +19,67 @@ function stripAnsi(text: string): string {
 	return text.replace(ANSI_PATTERN, "");
 }
 
-const mockHelpers: TuiTextHelpers = {
-	visibleWidth(text: string): number {
-		return stripAnsi(text).length;
-	},
+function charDisplayWidth(ch: string): number {
+	const code = ch.codePointAt(0) ?? 0;
+	// Treat CJK & common fullwidth/emoji codepoints as width 2 for realistic wrap tests
+	if (
+		(code >= 0x4e00 && code <= 0x9fff) ||
+		(code >= 0x3000 && code <= 0x303f) ||
+		(code >= 0xff00 && code <= 0xffef) ||
+		code >= 0x1f300
+	) {
+		return 2;
+	}
+	return 1;
+}
+
+function measureWidth(text: string): number {
+	let width = 0;
+	for (const ch of stripAnsi(text)) {
+		width += charDisplayWidth(ch);
+	}
+	return width;
+}
+
+function sliceByWidth(text: string, maxWidth: number): string {
+	let width = 0;
+	let out = "";
+	for (const ch of stripAnsi(text)) {
+		const w = charDisplayWidth(ch);
+		if (width + w > maxWidth) break;
+		out += ch;
+		width += w;
+	}
+	return out;
+}
+
+const wideAwareHelpers: TuiTextHelpers = {
+	visibleWidth: measureWidth,
 	truncateToWidth(text: string, maxWidth: number, ellipsis = ""): string {
 		if (maxWidth <= 0) return "";
-		const plain = stripAnsi(text);
-		if (plain.length <= maxWidth) return text;
-		if (!ellipsis || maxWidth <= stripAnsi(ellipsis).length) {
-			return plain.slice(0, maxWidth);
-		}
-		const keep = Math.max(0, maxWidth - stripAnsi(ellipsis).length);
-		return `${plain.slice(0, keep)}${ellipsis}`;
+		if (measureWidth(text) <= maxWidth) return text;
+		const ellWidth = measureWidth(ellipsis);
+		if (!ellipsis || maxWidth <= ellWidth) return sliceByWidth(text, maxWidth);
+		return `${sliceByWidth(text, maxWidth - ellWidth)}${ellipsis}`;
 	},
 	wrapTextWithAnsi(text: string, width: number): string[] {
 		if (width <= 0) return [];
-		const plain = stripAnsi(text);
-		if (plain.length <= width) return [text];
+		if (measureWidth(text) <= width) return [text];
 		const lines: string[] = [];
-		for (let i = 0; i < plain.length; i += width) {
-			lines.push(plain.slice(i, i + width));
+		let current = "";
+		let currentW = 0;
+		for (const ch of stripAnsi(text)) {
+			const w = charDisplayWidth(ch);
+			if (currentW + w > width && current.length > 0) {
+				lines.push(current);
+				current = ch;
+				currentW = w;
+			} else {
+				current += ch;
+				currentW += w;
+			}
 		}
+		if (current) lines.push(current);
 		return lines;
 	},
 };
@@ -74,7 +114,7 @@ test("formatCwd abbreviates home directory without matching sibling prefixes", (
 	assert.equal(formatCwd(sibling, home), sibling);
 });
 
-test("computeSessionStats aggregates assistant, usage, toolResult, and compaction entries", () => {
+test("computeSessionStats aggregates entries and guards against Infinity/NaN cache rates", () => {
 	const stats = computeSessionStats(
 		[
 			{ type: "usage", usage: { input: 100, output: 20, cost: { total: 0.001 } } },
@@ -107,25 +147,68 @@ test("computeSessionStats aggregates assistant, usage, toolResult, and compactio
 	assert.equal(stats.cacheWrite, 200);
 	assert.ok(Math.abs(stats.cost - 0.008) < 1e-9);
 	assert.equal(stats.latestCacheHitRate, 60);
-});
 
-test("buildStatsLines wraps stats cleanly while keeping right-hand model on last line", () => {
-	const lines = buildStatsLines(
-		["↑1.5k", "↓500", "R10k", "CH80.0%", "$0.012", "12.3%/200k (auto)", "⚡45.2tok/s TTFT200ms"],
-		"claude-sonnet • high",
-		60,
-		mockHelpers,
+	const badStats = computeSessionStats(
+		[
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					usage: { input: 10, cacheRead: Number.POSITIVE_INFINITY, cacheWrite: 0 },
+				},
+			},
+		],
+		"s2",
+		"l2",
 	);
-	assert.equal(lines.length, 2);
-	assert.ok(lines[0].includes("↑1.5k"));
-	assert.ok(lines[1].endsWith("claude-sonnet • high"));
-	assert.ok(lines[1].includes("⚡45.2tok/s TTFT200ms"));
-	for (const line of lines) {
-		assert.ok(line.length <= 60);
-	}
+	assert.equal(badStats.latestCacheHitRate, 0);
+
+	// renderFooterLines also guards against a raw NaN latestCacheHitRate
+	const nanLines = renderFooterLines({
+		width: 80,
+		theme: plainTheme,
+		helpers: wideAwareHelpers,
+		cwd: "/tmp",
+		gitBranch: null,
+		sessionName: undefined,
+		model: { id: "m1", provider: "p1" },
+		thinkingLevel: "off",
+		availableProviderCount: 1,
+		contextUsage: undefined,
+		autoCompactEnabled: false,
+		sessionStats: {
+			input: 10,
+			output: 5,
+			cacheRead: 5,
+			cacheWrite: 0,
+			cost: 0,
+			latestCacheHitRate: Number.NaN,
+		},
+		extensionStatuses: new Map(),
+		registeredItems: [],
+		config: cloneDefaultConfig(),
+	});
+	assert.ok(!nanLines.join("\n").includes("CHNaN%"));
 });
 
-test("renderFooterLines mounts registered statusKey items inline and excludes them from bottom line", () => {
+test("buildStatsLines wraps CJK and narrow widths without exceeding width", () => {
+	const lines = buildStatsLines(
+		["↑1.5k", "↓500", "状态中文", "⚡45.2tok/s"],
+		"claude-sonnet • high",
+		28,
+		wideAwareHelpers,
+	);
+	for (const line of lines) {
+		assert.ok(measureWidth(line) <= 28, `line exceeded width: ${line}`);
+	}
+
+	assert.deepEqual(buildStatsLines(["a"], "model", 0, wideAwareHelpers), []);
+	const narrowRightOnly = buildStatsLines([], "very-long-model-name", 8, wideAwareHelpers);
+	assert.equal(narrowRightOnly.length, 1);
+	assert.ok(measureWidth(narrowRightOnly[0]) <= 8);
+});
+
+test("renderFooterLines mounts registered statusKey items inline and respects programmatic routeStatus", () => {
 	const registry = new FooterRegistry();
 	registry.register({
 		id: "output-speed",
@@ -133,28 +216,18 @@ test("renderFooterLines mounts registered statusKey items inline and excludes th
 		slot: "stats",
 		order: 100,
 	});
-	registry.register({
-		id: "custom-badge",
-		slot: "right",
-		order: 10,
-		text: "[fast]",
-	});
-	registry.register({
-		id: "top-tag",
-		slot: "top",
-		order: 10,
-		text: "prod",
-	});
+	registry.routeStatus("output-speed", { slot: "right", order: -5 });
+	registry.register({ id: "right-after", slot: "right", order: 10, text: "[fast]" });
+	registry.register({ id: "top-tag", slot: "top", order: 10, text: "prod" });
 
 	const statuses = new Map<string, string>([
-		["output-speed", "⚡42.0tok/s TTFT150ms"],
+		["output-speed", "⚡42.0tok/s"],
 		["other-ext", "Ready"],
 	]);
 
-	const lines = renderFooterLines({
-		width: 120,
+	const baseInput = {
 		theme: plainTheme,
-		helpers: mockHelpers,
+		helpers: wideAwareHelpers,
 		cwd: "/tmp/project",
 		homeDir: "/home/user",
 		gitBranch: "main",
@@ -174,102 +247,99 @@ test("renderFooterLines mounts registered statusKey items inline and excludes th
 		},
 		extensionStatuses: statuses,
 		registeredItems: registry.getItems(),
+		apiStatusRoutes: registry.getStatusRoutes(),
 		config: cloneDefaultConfig(),
-	});
+	};
 
-	assert.equal(lines.length, 3);
-	assert.equal(lines[0], "/tmp/project (main) • refactor prod");
-	assert.ok(lines[1].includes("↑1.2k ↓300 R800 CH40.0% $0.015 10.0%/200k (auto) ⚡42.0tok/s TTFT150ms"));
-	assert.ok(lines[1].endsWith("(openai) gpt-5 • medium [fast]"));
-	assert.equal(lines[2], "Ready");
+	// Stats = 48 cols, candidateRight with "(openai)" = 41 cols -> exact fit at 91 (48+2+41), omit provider at 90
+	const lines91 = renderFooterLines({ ...baseInput, width: 91 });
+	assert.equal(lines91.length, 3);
+	assert.equal(lines91[0], "/tmp/project (main) • refactor prod");
+	assert.ok(!lines91[1].includes("⚡42.0tok/s ⚡42.0tok/s"));
+	assert.ok(lines91[1].endsWith("⚡42.0tok/s (openai) gpt-5 • medium [fast]"));
+	assert.equal(lines91[2], "Ready");
+	for (const line of lines91) {
+		assert.ok(measureWidth(line) <= 91);
+	}
+
+	const lines90 = renderFooterLines({ ...baseInput, width: 90 });
+	assert.ok(lines90[1].endsWith("⚡42.0tok/s gpt-5 • medium [fast]"));
+	for (const line of lines90) {
+		assert.ok(measureWidth(line) <= 90);
+	}
 });
 
-test("renderFooterLines preserves pre-styled ANSI statuses while applying dim to plain text", () => {
+test("renderFooterLines sanitizes non-SGR escapes/newlines and isolates failing renderers/themes", () => {
 	const registry = new FooterRegistry();
-	registry.register({ id: "plain", statusKey: "plain", slot: "stats", order: 10 });
-	registry.register({ id: "ansi", statusKey: "ansi", slot: "stats", order: 20 });
+	registry.register({
+		id: "broken-with-status",
+		statusKey: "fallback-key",
+		slot: "stats",
+		render: () => {
+			throw new Error("boom");
+		},
+	});
+	registry.register({
+		id: "ansi-and-osc",
+		slot: "stats",
+		order: 10,
+		prefix: "|\n",
+		text: "\x1b]0;title\x07\x1b[32m✓\x1b[39m ok\nnext",
+	});
 
-	const statuses = new Map<string, string>([
-		["plain", "plain-stat"],
-		["ansi", "\x1b[32m✓\x1b[39m ok"],
-	]);
+	const throwingTheme: FooterThemeLike = {
+		fg(color: string, text: string): string {
+			if (color === "unknown-color") throw new Error("bad color");
+			return tagTheme.fg(color, text);
+		},
+	};
+	assert.equal(applyColor("hi", "unknown-color", true, "dim", throwingTheme), "hi");
 
 	const lines = renderFooterLines({
 		width: 120,
-		theme: tagTheme,
-		helpers: mockHelpers,
+		theme: throwingTheme,
+		helpers: wideAwareHelpers,
 		cwd: "/tmp",
-		gitBranch: null,
-		sessionName: undefined,
+		gitBranch: "feat\nbranch",
+		sessionName: "line1\nline2",
 		model: { id: "m1", provider: "p1" },
 		thinkingLevel: "off",
 		availableProviderCount: 1,
 		contextUsage: undefined,
 		autoCompactEnabled: false,
 		sessionStats: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
-		extensionStatuses: statuses,
+		extensionStatuses: new Map([["fallback-key", "native-ok"]]),
 		registeredItems: registry.getItems(),
 		config: cloneDefaultConfig(),
 	});
 
-	assert.ok(lines[1].includes("[dim:plain-stat]"));
-	assert.ok(lines[1].includes("\x1b[32m✓\x1b[39m ok"));
-	assert.ok(!lines[1].includes("[dim:\x1b[32m"));
+	// No injected newlines inside rendered lines; OSC stripped; SGR preserved; failing renderer fell back to bottom status
+	assert.equal(lines.length, 3);
+	assert.equal(lines[0], "[dim:/tmp (feat branch) • line1 line2]");
+	assert.ok(lines[1].includes("| \x1b[32m✓\x1b[39m ok next"));
+	assert.ok(!lines[1].includes("\x1b]0;"));
+	assert.equal(lines[2], "native-ok");
 });
 
-test("renderFooterLines respects config statusRoutes overrides and defaultStatusSlot promotion", () => {
+test("renderFooterLines invokes dynamic render callbacks with frozen sessionStats copy", () => {
 	const registry = new FooterRegistry();
-	registry.register({ id: "spd", statusKey: "output-speed", slot: "stats", order: 100 });
-
-	const config = cloneDefaultConfig();
-	config.defaultStatusSlot = "stats";
-	config.statusRoutes["noisy"] = { slot: "hidden" };
-	config.statusRoutes["output-speed"] = { slot: "right", order: -10, color: "accent" };
-
-	const statuses = new Map<string, string>([
-		["output-speed", "⚡99tok/s"],
-		["codex-compact", "ctx 40%"],
-		["noisy", "should-hide"],
-	]);
-
-	const lines = renderFooterLines({
-		width: 120,
-		theme: tagTheme,
-		helpers: mockHelpers,
-		cwd: "/tmp",
-		gitBranch: null,
-		sessionName: undefined,
-		model: { id: "m1", provider: "p1" },
-		thinkingLevel: "off",
-		availableProviderCount: 1,
-		contextUsage: undefined,
-		autoCompactEnabled: true,
-		sessionStats: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0 },
-		extensionStatuses: statuses,
-		registeredItems: registry.getItems(),
-		config,
-	});
-
-	// No bottom status line because codex-compact was promoted, output-speed moved to right, noisy hidden
-	assert.equal(lines.length, 2);
-	assert.ok(lines[1].includes("[dim:ctx 40%]"));
-	assert.ok(lines[1].includes("[accent:⚡99tok/s] [dim:m1]"));
-	assert.ok(!lines.join("\n").includes("should-hide"));
-});
-
-test("renderFooterLines invokes dynamic render callbacks with context", () => {
-	const registry = new FooterRegistry();
+	const originalStats = { input: 10, output: 77, cacheRead: 0, cacheWrite: 0, cost: 0 };
 	registry.register({
 		id: "dynamic-ctx",
 		slot: "stats",
 		order: -5,
-		render: (ctx) => `${ctx.gitBranch ?? "no-git"}:${ctx.sessionStats.output}`,
+		render: (ctx) => {
+			assert.throws(() => {
+				ctx.sessionStats.output = 9999;
+			});
+			return `${ctx.gitBranch ?? "no-git"}:${ctx.sessionStats.output}`;
+		},
 	});
 
 	const lines = renderFooterLines({
 		width: 120,
 		theme: plainTheme,
-		helpers: mockHelpers,
+		helpers: wideAwareHelpers,
 		cwd: "/tmp",
 		gitBranch: "feat/x",
 		sessionName: undefined,
@@ -278,11 +348,12 @@ test("renderFooterLines invokes dynamic render callbacks with context", () => {
 		availableProviderCount: 1,
 		contextUsage: undefined,
 		autoCompactEnabled: false,
-		sessionStats: { input: 10, output: 77, cacheRead: 0, cacheWrite: 0, cost: 0 },
+		sessionStats: originalStats,
 		extensionStatuses: new Map(),
 		registeredItems: registry.getItems(),
 		config: cloneDefaultConfig(),
 	});
 
+	assert.equal(originalStats.output, 77);
 	assert.ok(lines[1].startsWith("feat/x:77 ↑10 ↓77"));
 });

@@ -21,14 +21,24 @@ import type {
 	TuiTextHelpers,
 } from "./types.ts";
 
-const ANSI_CSI_PATTERN = /\x1b\[[0-9;]*m/;
+const ANSI_SGR_PATTERN = /\x1b\[[0-9;]*m/;
+const OSC_ESCAPE_PATTERN = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const NON_SGR_CSI_PATTERN = /\x1b\[[0-9;?]*[A-Za-ln-z]/g;
 
 export function hasAnsi(text: string): boolean {
-	return ANSI_CSI_PATTERN.test(text);
+	return ANSI_SGR_PATTERN.test(text);
+}
+
+function stripUnsafeEscapes(text: string): string {
+	return text.replace(OSC_ESCAPE_PATTERN, "").replace(NON_SGR_CSI_PATTERN, "");
 }
 
 export function sanitizeSingleLine(text: string): string {
-	return text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+	return stripUnsafeEscapes(text).replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim();
+}
+
+export function sanitizeAffix(text: string): string {
+	return stripUnsafeEscapes(text).replace(/[\r\n\t]/g, " ");
 }
 
 export function formatTokens(count: number): string {
@@ -64,7 +74,11 @@ export function applyColor(
 	if (!resolvedColor || resolvedColor === "auto") {
 		return text;
 	}
-	return theme.fg(resolvedColor, text);
+	try {
+		return theme.fg(resolvedColor, text);
+	} catch {
+		return text;
+	}
 }
 
 export function wrapStatsParts(
@@ -197,13 +211,17 @@ export interface SessionEntryLike {
 	};
 }
 
+function finiteNumber(value: number | undefined): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
 function addUsage(totals: SessionUsageTotals, usage: SessionUsageLike | undefined): void {
 	if (!usage) return;
-	totals.input += Number.isFinite(usage.input) ? (usage.input ?? 0) : 0;
-	totals.output += Number.isFinite(usage.output) ? (usage.output ?? 0) : 0;
-	totals.cacheRead += Number.isFinite(usage.cacheRead) ? (usage.cacheRead ?? 0) : 0;
-	totals.cacheWrite += Number.isFinite(usage.cacheWrite) ? (usage.cacheWrite ?? 0) : 0;
-	totals.cost += Number.isFinite(usage.cost?.total) ? (usage.cost?.total ?? 0) : 0;
+	totals.input += finiteNumber(usage.input);
+	totals.output += finiteNumber(usage.output);
+	totals.cacheRead += finiteNumber(usage.cacheRead);
+	totals.cacheWrite += finiteNumber(usage.cacheWrite);
+	totals.cost += finiteNumber(usage.cost?.total);
 }
 
 export function computeSessionStats(
@@ -228,10 +246,12 @@ export function computeSessionStats(
 			addUsage(stats, entry.message.usage);
 			const usage = entry.message.usage;
 			if (usage) {
-				const promptTokens =
-					(usage.input ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-				stats.latestCacheHitRate =
-					promptTokens > 0 ? ((usage.cacheRead ?? 0) / promptTokens) * 100 : undefined;
+				const input = finiteNumber(usage.input);
+				const cacheRead = finiteNumber(usage.cacheRead);
+				const cacheWrite = finiteNumber(usage.cacheWrite);
+				const promptTokens = input + cacheRead + cacheWrite;
+				const rate = promptTokens > 0 ? (cacheRead / promptTokens) * 100 : undefined;
+				stats.latestCacheHitRate = rate !== undefined && Number.isFinite(rate) ? rate : undefined;
 			}
 		} else if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.usage) {
 			addUsage(stats, entry.message.usage);
@@ -250,15 +270,46 @@ type OrderedSlotFragment = {
 	rendered: string;
 };
 
+function formatSlotText(
+	rawText: string,
+	slot: Exclude<FooterSlot, "hidden">,
+	options: {
+		color?: FooterColor;
+		preserveAnsi?: boolean;
+		prefix?: string;
+		suffix?: string;
+	},
+	theme: FooterThemeLike,
+): string | undefined {
+	const clean = sanitizeSingleLine(rawText);
+	if (!clean) return undefined;
+	const defaultColor: FooterColor = slot === "status" ? "auto" : "dim";
+	const colored = applyColor(
+		clean,
+		options.color ?? "auto",
+		options.preserveAnsi ?? true,
+		defaultColor,
+		theme,
+	);
+	const prefix = options.prefix ? sanitizeAffix(options.prefix) : "";
+	const suffix = options.suffix ? sanitizeAffix(options.suffix) : "";
+	return `${prefix}${colored}${suffix}`;
+}
+
+type EvaluatedItemResult =
+	| { status: "render"; slot: FooterSlot; order: number; text: string }
+	| { status: "empty" }
+	| { status: "thrown" };
+
 function evaluateRegisteredItem(
 	item: ResolvedFooterItem,
 	renderCtx: FooterRenderContext,
 	statusRouteOverride: StatusRouteConfig | undefined,
-): { slot: FooterSlot; order: number; text: string } | undefined {
-	if (!item.visible) return undefined;
+): EvaluatedItemResult {
+	if (!item.visible) return { status: "empty" };
 
 	const slot = statusRouteOverride?.slot ?? item.slot;
-	if (slot === "hidden") return undefined;
+	if (slot === "hidden") return { status: "empty" };
 
 	let rawText: string | undefined;
 	if (item.render) {
@@ -270,7 +321,7 @@ function evaluateRegisteredItem(
 				rawText = result;
 			}
 		} catch {
-			return undefined;
+			return { status: "thrown" };
 		}
 	} else if (item.statusKey) {
 		rawText = renderCtx.extensionStatuses.get(item.statusKey) ?? item.text;
@@ -278,21 +329,27 @@ function evaluateRegisteredItem(
 		rawText = item.text;
 	}
 
-	if (typeof rawText !== "string") return undefined;
-	const clean = sanitizeSingleLine(rawText);
-	if (!clean) return undefined;
+	if (typeof rawText !== "string") return { status: "empty" };
 
-	const prefix = statusRouteOverride?.prefix ?? item.prefix;
-	const suffix = statusRouteOverride?.suffix ?? item.suffix;
-	const color = statusRouteOverride?.color ?? item.color;
-	const preserveAnsi = statusRouteOverride?.preserveAnsi ?? item.preserveAnsi;
-	const order = statusRouteOverride?.order ?? item.order;
+	const formatted = formatSlotText(
+		rawText,
+		slot,
+		{
+			color: statusRouteOverride?.color ?? item.color,
+			preserveAnsi: statusRouteOverride?.preserveAnsi ?? item.preserveAnsi,
+			prefix: statusRouteOverride?.prefix ?? item.prefix,
+			suffix: statusRouteOverride?.suffix ?? item.suffix,
+		},
+		renderCtx.theme,
+	);
+	if (!formatted) return { status: "empty" };
 
-	const defaultColor: FooterColor = slot === "status" ? "auto" : "dim";
-	const colored = applyColor(clean, color, preserveAnsi, defaultColor, renderCtx.theme);
-	const withAffixes = `${prefix}${colored}${suffix}`;
-
-	return { slot, order, text: withAffixes };
+	return {
+		status: "render",
+		slot,
+		order: statusRouteOverride?.order ?? item.order,
+		text: formatted,
+	};
 }
 
 export interface RenderFooterInput {
@@ -311,6 +368,7 @@ export interface RenderFooterInput {
 	sessionStats: SessionUsageTotals & { latestCacheHitRate?: number };
 	extensionStatuses: ReadonlyMap<string, string>;
 	registeredItems: readonly ResolvedFooterItem[];
+	apiStatusRoutes?: ReadonlyMap<string, StatusRouteConfig>;
 	config: CustomFooterConfig;
 }
 
@@ -331,22 +389,27 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		sessionStats,
 		extensionStatuses,
 		registeredItems,
+		apiStatusRoutes,
 		config,
 	} = input;
 
 	if (width <= 0) return [];
 
+	const safeGitBranch = gitBranch ? sanitizeSingleLine(gitBranch) : null;
+	const safeSessionName = sessionName ? sanitizeSingleLine(sessionName) : undefined;
+	const safeStatsSnapshot = { ...sessionStats };
+
 	const renderCtx: FooterRenderContext = {
 		width,
 		theme,
 		cwd,
-		gitBranch,
-		sessionName,
+		gitBranch: safeGitBranch,
+		sessionName: safeSessionName,
 		model,
 		thinkingLevel,
 		availableProviderCount,
 		contextUsage,
-		sessionStats,
+		sessionStats: Object.freeze({ ...sessionStats }),
 		extensionStatuses,
 	};
 
@@ -359,13 +422,23 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 
 	const claimedStatusKeys = new Set<string>();
 
+	const resolveStatusOverride = (statusKey: string): StatusRouteConfig | undefined => {
+		const apiRoute = apiStatusRoutes?.get(statusKey);
+		const cfgRoute = Object.hasOwn(config.statusRoutes, statusKey)
+			? config.statusRoutes[statusKey]
+			: undefined;
+		if (!apiRoute && !cfgRoute) return undefined;
+		return { ...apiRoute, ...cfgRoute };
+	};
+
 	for (const item of registeredItems) {
-		if (item.statusKey) {
+		const routeOverride = item.statusKey ? resolveStatusOverride(item.statusKey) : undefined;
+		const evaluated = evaluateRegisteredItem(item, renderCtx, routeOverride);
+
+		if (item.statusKey && evaluated.status !== "thrown") {
 			claimedStatusKeys.add(item.statusKey);
 		}
-		const routeOverride = item.statusKey ? config.statusRoutes[item.statusKey] : undefined;
-		const evaluated = evaluateRegisteredItem(item, renderCtx, routeOverride);
-		if (!evaluated || evaluated.slot === "hidden") continue;
+		if (evaluated.status !== "render" || evaluated.slot === "hidden") continue;
 
 		slotBuckets[evaluated.slot].push({
 			order: evaluated.order,
@@ -385,26 +458,30 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	for (const key of unclaimedKeys) {
 		const rawText = extensionStatuses.get(key);
 		if (typeof rawText !== "string") continue;
-		const clean = sanitizeSingleLine(rawText);
-		if (!clean) continue;
 
-		const route = config.statusRoutes[key];
+		const route = resolveStatusOverride(key);
 		const slot = route?.slot ?? config.defaultStatusSlot;
 		if (slot === "hidden") continue;
 
-		const order = route?.order ?? (slot === "status" ? 100 : 200);
-		const color = route?.color ?? "auto";
-		const preserveAnsi = route?.preserveAnsi ?? true;
-		const prefix = route?.prefix ?? "";
-		const suffix = route?.suffix ?? "";
-		const defaultColor: FooterColor = slot === "status" ? "auto" : "dim";
-		const colored = applyColor(clean, color, preserveAnsi, defaultColor, theme);
+		const formatted = formatSlotText(
+			rawText,
+			slot,
+			{
+				color: route?.color,
+				preserveAnsi: route?.preserveAnsi,
+				prefix: route?.prefix,
+				suffix: route?.suffix,
+			},
+			theme,
+		);
+		if (!formatted) continue;
 
+		const order = route?.order ?? (slot === "status" ? 100 : 200);
 		slotBuckets[slot].push({
 			order,
 			seq: unclaimedSeq++,
 			sortKey: key,
-			rendered: `${prefix}${colored}${suffix}`,
+			rendered: formatted,
 		});
 	}
 
@@ -416,20 +493,20 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	// 1. Top line: cwd (git branch) • session name + "top" slot items
 	const topSegments: string[] = [];
 	if (config.builtIn.cwd) {
-		let cwdLabel = formatCwd(cwd, homeDir);
-		if (config.builtIn.gitBranch && gitBranch) {
-			cwdLabel += ` (${gitBranch})`;
+		let cwdLabel = sanitizeSingleLine(formatCwd(cwd, homeDir));
+		if (config.builtIn.gitBranch && safeGitBranch) {
+			cwdLabel += ` (${safeGitBranch})`;
 		}
-		if (config.builtIn.sessionName && sessionName) {
-			cwdLabel += ` • ${sessionName}`;
+		if (config.builtIn.sessionName && safeSessionName) {
+			cwdLabel += ` • ${safeSessionName}`;
 		}
-		topSegments.push(theme.fg("dim", cwdLabel));
+		topSegments.push(applyColor(cwdLabel, "dim", false, "dim", theme));
 	} else {
-		if (config.builtIn.gitBranch && gitBranch) {
-			topSegments.push(theme.fg("dim", `(${gitBranch})`));
+		if (config.builtIn.gitBranch && safeGitBranch) {
+			topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
 		}
-		if (config.builtIn.sessionName && sessionName) {
-			topSegments.push(theme.fg("dim", sessionName));
+		if (config.builtIn.sessionName && safeSessionName) {
+			topSegments.push(applyColor(safeSessionName, "dim", false, "dim", theme));
 		}
 	}
 
@@ -438,27 +515,30 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 
 	// 2. Stats line: built-in usage stats (conceptual order 0) + "stats" slot items
 	const builtInStats: string[] = [];
-	if (config.builtIn.input && sessionStats.input) {
-		builtInStats.push(theme.fg("dim", `↑${formatTokens(sessionStats.input)}`));
+	if (config.builtIn.input && safeStatsSnapshot.input) {
+		builtInStats.push(applyColor(`↑${formatTokens(safeStatsSnapshot.input)}`, "dim", false, "dim", theme));
 	}
-	if (config.builtIn.output && sessionStats.output) {
-		builtInStats.push(theme.fg("dim", `↓${formatTokens(sessionStats.output)}`));
+	if (config.builtIn.output && safeStatsSnapshot.output) {
+		builtInStats.push(applyColor(`↓${formatTokens(safeStatsSnapshot.output)}`, "dim", false, "dim", theme));
 	}
-	if (config.builtIn.cacheRead && sessionStats.cacheRead) {
-		builtInStats.push(theme.fg("dim", `R${formatTokens(sessionStats.cacheRead)}`));
+	if (config.builtIn.cacheRead && safeStatsSnapshot.cacheRead) {
+		builtInStats.push(applyColor(`R${formatTokens(safeStatsSnapshot.cacheRead)}`, "dim", false, "dim", theme));
 	}
-	if (config.builtIn.cacheWrite && sessionStats.cacheWrite) {
-		builtInStats.push(theme.fg("dim", `W${formatTokens(sessionStats.cacheWrite)}`));
+	if (config.builtIn.cacheWrite && safeStatsSnapshot.cacheWrite) {
+		builtInStats.push(applyColor(`W${formatTokens(safeStatsSnapshot.cacheWrite)}`, "dim", false, "dim", theme));
 	}
 	if (
 		config.builtIn.cacheHitRate &&
-		(sessionStats.cacheRead > 0 || sessionStats.cacheWrite > 0) &&
-		sessionStats.latestCacheHitRate !== undefined
+		(safeStatsSnapshot.cacheRead > 0 || safeStatsSnapshot.cacheWrite > 0) &&
+		typeof safeStatsSnapshot.latestCacheHitRate === "number" &&
+		Number.isFinite(safeStatsSnapshot.latestCacheHitRate)
 	) {
-		builtInStats.push(theme.fg("dim", `CH${sessionStats.latestCacheHitRate.toFixed(1)}%`));
+		builtInStats.push(
+			applyColor(`CH${safeStatsSnapshot.latestCacheHitRate.toFixed(1)}%`, "dim", false, "dim", theme),
+		);
 	}
-	if (config.builtIn.cost && sessionStats.cost) {
-		builtInStats.push(theme.fg("dim", `$${sessionStats.cost.toFixed(3)}`));
+	if (config.builtIn.cost && safeStatsSnapshot.cost) {
+		builtInStats.push(applyColor(`$${safeStatsSnapshot.cost.toFixed(3)}`, "dim", false, "dim", theme));
 	}
 	if (config.builtIn.context) {
 		const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
@@ -470,13 +550,9 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			contextPercent === "?"
 				? `?/${formatTokens(contextWindow)}${auto}`
 				: `${contextPercent}%/${formatTokens(contextWindow)}${auto}`;
-		const contextDisplay =
-			contextPercentValue > 90
-				? theme.fg("error", contextText)
-				: contextPercentValue > 70
-					? theme.fg("warning", contextText)
-					: theme.fg("dim", contextText);
-		builtInStats.push(contextDisplay);
+		const contextColor: FooterColor =
+			contextPercentValue > 90 ? "error" : contextPercentValue > 70 ? "warning" : "dim";
+		builtInStats.push(applyColor(contextText, contextColor, false, "dim", theme));
 	}
 
 	const statsBefore = sortFragments(slotBuckets.stats.filter((item) => item.order < 0));
@@ -488,22 +564,30 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	const rightAfter = sortFragments(slotBuckets.right.filter((item) => item.order >= 0));
 
 	let modelRight = "";
+	const thinkingSuffix =
+		config.builtIn.thinking && model?.reasoning
+			? thinkingLevel && thinkingLevel !== "off"
+				? thinkingLevel
+				: "thinking off"
+			: undefined;
+
 	if (config.builtIn.model) {
 		let label = model?.id ?? "no-model";
-		if (config.builtIn.thinking && model?.reasoning) {
-			const level = thinkingLevel || "off";
-			label = level === "off" ? `${label} • thinking off` : `${label} • ${level}`;
+		if (thinkingSuffix) {
+			label = `${label} • ${thinkingSuffix}`;
 		}
 		if (config.builtIn.provider && availableProviderCount > 1 && model) {
 			const withProvider = `(${model.provider}) ${label}`;
 			const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
-			const extraRightWidth = helpers.visibleWidth([...rightBefore, ...rightAfter].join(" "));
-			const rightPrefixPadding = extraRightWidth > 0 ? extraRightWidth + 1 : 0;
-			if (leftEstimate + 2 + helpers.visibleWidth(withProvider) + rightPrefixPadding <= width) {
+			const candidateRight = [...rightBefore, withProvider, ...rightAfter].join(" ");
+			const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
+			if (leftReserve + helpers.visibleWidth(candidateRight) <= width) {
 				label = withProvider;
 			}
 		}
-		modelRight = theme.fg("dim", label);
+		modelRight = applyColor(label, "dim", false, "dim", theme);
+	} else if (thinkingSuffix) {
+		modelRight = applyColor(thinkingSuffix, "dim", false, "dim", theme);
 	}
 
 	const rightParts = [
@@ -516,7 +600,11 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	const lines: string[] = [];
 	if (topSegments.length > 0) {
 		lines.push(
-			helpers.truncateToWidth(topSegments.join(" "), width, theme.fg("dim", "...")),
+			helpers.truncateToWidth(
+				topSegments.join(" "),
+				width,
+				applyColor("...", "dim", false, "dim", theme),
+			),
 		);
 	}
 
@@ -531,7 +619,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			helpers.truncateToWidth(
 				bottomStatuses.join(" "),
 				width,
-				theme.fg("dim", "..."),
+				applyColor("...", "dim", false, "dim", theme),
 			),
 		);
 	}

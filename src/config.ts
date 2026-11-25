@@ -1,14 +1,14 @@
 /**
- * Configuration loading, validation, and persistence for pi-custom-footer.
+ * Configuration loading, validation, and atomic persistence for pi-custom-footer.
  *
  * Depends only on Node built-ins and ./types.ts so unit tests can execute it
  * directly without the Pi host runtime.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { normalizeSlot } from "./registry.ts";
+import { FOOTER_SLOTS, isValidSlot } from "./registry.ts";
 import type {
 	BuiltInFooterFlags,
 	CustomFooterConfig,
@@ -47,7 +47,7 @@ function isRecord(value: unknown): value is RawRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isReservedKey(key: string): boolean {
+export function isReservedKey(key: string): boolean {
 	return key === "__proto__" || key === "constructor" || key === "prototype";
 }
 
@@ -98,12 +98,11 @@ function applyPartialConfig(
 	}
 
 	if ("defaultStatusSlot" in raw) {
-		const normalized = normalizeSlot(raw.defaultStatusSlot, target.defaultStatusSlot);
-		if (typeof raw.defaultStatusSlot === "string" && normalized === raw.defaultStatusSlot) {
-			target.defaultStatusSlot = normalized;
+		if (isValidSlot(raw.defaultStatusSlot)) {
+			target.defaultStatusSlot = raw.defaultStatusSlot;
 		} else {
 			warnings.push(
-				`${sourceLabel}.defaultStatusSlot: expected one of stats, right, top, status, hidden`,
+				`${sourceLabel}.defaultStatusSlot: expected one of ${FOOTER_SLOTS.join(", ")}`,
 			);
 		}
 	}
@@ -148,8 +147,7 @@ function parseRouteConfig(
 	warnings: string[],
 ): StatusRouteConfig | undefined {
 	if (typeof value === "string") {
-		const slot = normalizeSlot(value, "status");
-		if (slot === value) return { slot };
+		if (isValidSlot(value)) return { slot: value };
 		warnings.push(`${label}: invalid slot ${JSON.stringify(value)}`);
 		return undefined;
 	}
@@ -160,10 +158,10 @@ function parseRouteConfig(
 
 	const route: StatusRouteConfig = {};
 	if ("slot" in value) {
-		if (typeof value.slot === "string" && normalizeSlot(value.slot, "status") === value.slot) {
+		if (isValidSlot(value.slot)) {
 			route.slot = value.slot as FooterSlot;
 		} else {
-			warnings.push(`${label}.slot: expected one of stats, right, top, status, hidden`);
+			warnings.push(`${label}.slot: expected one of ${FOOTER_SLOTS.join(", ")}`);
 		}
 	}
 	if ("order" in value) {
@@ -210,11 +208,34 @@ function readJsonFile(
 	}
 }
 
+function writeJsonAtomic(filePath: string, data: unknown): void {
+	const dir = dirname(filePath);
+	mkdirSync(dir, { recursive: true });
+	const tmpPath = join(
+		dir,
+		`.${CONFIG_FILE_NAME}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
+	);
+	try {
+		writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+		renameSync(tmpPath, filePath);
+	} catch (error) {
+		try {
+			if (existsSync(tmpPath)) unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup failures
+		}
+		throw error;
+	}
+}
+
 export interface LoadedConfigResult {
 	config: CustomFooterConfig;
 	warnings: string[];
 	userConfigPath: string;
+	userConfigExists: boolean;
 	projectConfigPath?: string;
+	projectConfigExists: boolean;
+	projectConfig?: CustomFooterConfig;
 }
 
 export function loadCustomFooterConfig(options?: {
@@ -226,18 +247,23 @@ export function loadCustomFooterConfig(options?: {
 	const config = cloneDefaultConfig();
 	const warnings: string[] = [];
 	const userConfigPath = resolveUserConfigPath(options);
+	const userConfigExists = existsSync(userConfigPath);
 	const projectConfigPath = options?.cwd
 		? resolveProjectConfigPath(options.cwd, options.configDirName)
 		: undefined;
+	const projectConfigExists = Boolean(projectConfigPath && existsSync(projectConfigPath));
 
 	const userRaw = readJsonFile(userConfigPath, warnings);
 	if (userRaw !== undefined) {
 		applyPartialConfig(config, userRaw, userConfigPath, warnings);
 	}
 
+	let projectConfig: CustomFooterConfig | undefined;
 	if (projectConfigPath) {
 		const projectRaw = readJsonFile(projectConfigPath, warnings);
 		if (projectRaw !== undefined) {
+			projectConfig = cloneDefaultConfig();
+			applyPartialConfig(projectConfig, projectRaw, projectConfigPath, []);
 			applyPartialConfig(config, projectRaw, projectConfigPath, warnings);
 		}
 	}
@@ -246,7 +272,10 @@ export function loadCustomFooterConfig(options?: {
 		config,
 		warnings,
 		userConfigPath,
+		userConfigExists,
 		projectConfigPath,
+		projectConfigExists,
+		projectConfig,
 	};
 }
 
@@ -259,7 +288,55 @@ export function saveUserFooterConfig(
 	},
 ): string {
 	const filePath = resolveUserConfigPath(options);
-	mkdirSync(dirname(filePath), { recursive: true });
-	writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+	writeJsonAtomic(filePath, config);
 	return filePath;
+}
+
+export type PatchUserConfigResult =
+	| { ok: true; filePath: string; changed: boolean }
+	| { ok: false; filePath: string; error: string };
+
+/**
+ * Safely patch the user's raw custom-footer.json without stripping unknown keys
+ * or overwriting an existing invalid-JSON file with defaults.
+ */
+export function patchUserFooterConfig(
+	mutator: (raw: RawRecord) => boolean | void,
+	options?: {
+		agentDir?: string;
+		configDirName?: string;
+		homeDir?: string;
+	},
+): PatchUserConfigResult {
+	const filePath = resolveUserConfigPath(options);
+	let rawObj: RawRecord = {};
+
+	if (existsSync(filePath)) {
+		try {
+			const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+			if (!isRecord(parsed)) {
+				return {
+					ok: false,
+					filePath,
+					error: `${filePath}: expected a top-level JSON object; refusing to overwrite`,
+				};
+			}
+			rawObj = parsed;
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			return {
+				ok: false,
+				filePath,
+				error: `${filePath}: failed to parse existing JSON (${message}); refusing to overwrite`,
+			};
+		}
+	}
+
+	const mutated = mutator(rawObj);
+	if (mutated === false) {
+		return { ok: true, filePath, changed: false };
+	}
+
+	writeJsonAtomic(filePath, rawObj);
+	return { ok: true, filePath, changed: true };
 }
