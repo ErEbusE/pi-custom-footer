@@ -1,0 +1,175 @@
+/**
+ * Shared TypeScript contracts for pi-custom-footer.
+ *
+ * Kept free of runtime dependencies so plugins and unit tests can import
+ * these types under plain Node.js without the Pi host runtime.
+ */
+
+export type FooterSlot = "stats" | "right" | "top" | "status" | "hidden";
+
+export type FooterColor =
+	| "auto"
+	| "dim"
+	| "muted"
+	| "text"
+	| "accent"
+	| "success"
+	| "warning"
+	| "error"
+	| (string & {});
+
+export interface FooterThemeLike {
+	fg(color: string, text: string): string;
+}
+
+export interface FooterModelLike {
+	id: string;
+	provider: string;
+	contextWindow?: number;
+	reasoning?: boolean;
+}
+
+export interface FooterContextUsageLike {
+	tokens: number | null;
+	contextWindow: number;
+	percent: number | null;
+}
+
+export interface SessionUsageTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+}
+
+export interface CachedSessionStats extends SessionUsageTotals {
+	sessionId: string;
+	leafId: string | null;
+	latestCacheHitRate?: number;
+}
+
+export interface FooterRenderContext {
+	width: number;
+	theme: FooterThemeLike;
+	cwd: string;
+	gitBranch: string | null;
+	sessionName: string | undefined;
+	model: FooterModelLike | undefined;
+	thinkingLevel: string | undefined;
+	availableProviderCount: number;
+	contextUsage: FooterContextUsageLike | undefined;
+	sessionStats: SessionUsageTotals & { latestCacheHitRate?: number };
+	extensionStatuses: ReadonlyMap<string, string>;
+}
+
+export type FooterItemRenderer = (
+	context: FooterRenderContext,
+) => string | string[] | undefined | null;
+
+export interface FooterItemRegistration {
+	/** Unique identifier for this footer entry (upserts if already registered). */
+	id: string;
+	/** Target footer slot. Defaults to "stats" (inline with native stats). */
+	slot?: FooterSlot;
+	/** Optional native `ctx.ui.setStatus(key, text)` key to bind to. */
+	statusKey?: string;
+	/** Numeric order within the slot (lower renders earlier; defaults to 100). */
+	order?: number;
+	/** Static or pushed text used when `render` is omitted and `statusKey` is absent/empty. */
+	text?: string;
+	/** Dynamic renderer invoked on every footer render pass. */
+	render?: FooterItemRenderer;
+	/** Theme foreground token or "auto" (preserves existing ANSI, else falls back to slot default). */
+	color?: FooterColor;
+	/** Preserve existing ANSI escape sequences instead of re-wrapping with `color`. Defaults to true. */
+	preserveAnsi?: boolean;
+	/** Optional prefix placed before the rendered text (outside empty checks). */
+	prefix?: string;
+	/** Optional suffix placed after the rendered text (outside empty checks). */
+	suffix?: string;
+	/** Toggle item visibility without unregistering it. Defaults to true. */
+	visible?: boolean;
+	/** Optional owning plugin/source identifier for bulk cleanup or diagnostics. */
+	source?: string;
+}
+
+export interface FooterItemUpdate {
+	id: string;
+	slot?: FooterSlot;
+	statusKey?: string;
+	order?: number;
+	text?: string;
+	render?: FooterItemRenderer;
+	color?: FooterColor;
+	preserveAnsi?: boolean;
+	prefix?: string;
+	suffix?: string;
+	visible?: boolean;
+	source?: string;
+}
+
+export interface ResolvedFooterItem {
+	id: string;
+	slot: FooterSlot;
+	statusKey?: string;
+	order: number;
+	seq: number;
+	text?: string;
+	render?: FooterItemRenderer;
+	color: FooterColor;
+	preserveAnsi: boolean;
+	prefix: string;
+	suffix: string;
+	visible: boolean;
+	source?: string;
+}
+
+export interface StatusRouteConfig {
+	slot?: FooterSlot;
+	order?: number;
+	color?: FooterColor;
+	preserveAnsi?: boolean;
+	prefix?: string;
+	suffix?: string;
+}
+
+export interface BuiltInFooterFlags {
+	cwd: boolean;
+	gitBranch: boolean;
+	sessionName: boolean;
+	input: boolean;
+	output: boolean;
+	cacheRead: boolean;
+	cacheWrite: boolean;
+	cacheHitRate: boolean;
+	cost: boolean;
+	context: boolean;
+	model: boolean;
+	provider: boolean;
+	thinking: boolean;
+}
+
+export interface CustomFooterConfig {
+	enabled: boolean;
+	defaultStatusSlot: FooterSlot;
+	statusRoutes: Record<string, StatusRouteConfig>;
+	builtIn: BuiltInFooterFlags;
+}
+
+export interface CustomFooterApi {
+	readonly version: 1;
+	register(item: FooterItemRegistration): () => void;
+	update(idOrPatch: string | FooterItemUpdate, patch?: Omit<FooterItemUpdate, "id">): boolean;
+	unregister(id: string): boolean;
+	unregisterSource(source: string): number;
+	routeStatus(statusKey: string, route: FooterSlot | StatusRouteConfig): () => void;
+	getItems(): readonly ResolvedFooterItem[];
+	requestRender(): void;
+}
+
+export interface TuiTextHelpers {
+	truncateToWidth(text: string, maxWidth: number, ellipsis?: string): string;
+	visibleWidth(text: string): number;
+	wrapTextWithAnsi(text: string, width: number): string[];
+}
