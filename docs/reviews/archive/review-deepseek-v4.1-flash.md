@@ -1,11 +1,13 @@
 <!--
-Reviewed Commit: 66b6f552ed8be6da443f0802df9c5a3d98efc9cf (66b6f55)
+Reviewed Commit: 1744d39fa326f645e36d0f5b991fa04bd2506944 (1744d39)
 Reviewer Model: opencode-go/deepseek-v4.1-flash (via pi --provider magpie --thinking high)
 Reviewed Date: 2026-11-26
+Status: Archived (baseline review; findings addressed in b3ff3eb)
 -->
 
-> **Reviewed Repository State:** `66b6f55` (`66b6f552ed8be6da443f0802df9c5a3d98efc9cf`)  
-> **Model:** `opencode-go/deepseek-v4.1-flash (via pi --provider magpie --thinking high)`
+> **Reviewed Repository State:** `1744d39` (`1744d39fa326f645e36d0f5b991fa04bd2506944`)  
+> **Model:** `opencode-go/deepseek-v4.1-flash (via pi --provider magpie --thinking high)`  
+> **Status:** Archived (baseline findings addressed in `b3ff3eb`)
 
 ---
 I reviewed every source/test file, the README, `pi-token-speed/token-speed.ts`, and the Pi 1.6.0 docs (`extensions.md`, `packages.md`, `rpc-extension-ui.md`, `tui.md`, `configuration.md`). Note: my toolset here is read-only file access (no shell), so everything below is static analysis; I could not execute `npm test`/`npm run check`.
