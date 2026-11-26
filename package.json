@@ -28,6 +28,6 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "check": "node --check src/types.ts && node --check src/registry.ts && node --check src/config.ts && node --check src/layout.ts && node --check src/api.ts && node --check src/index.ts"
+    "check": "node --check src/types.ts && node --check src/registry.ts && node --check src/config.ts && node --check src/layout.ts && node --check src/tui.ts && node --check src/api.ts && node --check src/index.ts"
   }
 }

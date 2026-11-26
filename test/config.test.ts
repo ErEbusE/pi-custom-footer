@@ -137,3 +137,25 @@ test("loadCustomFooterConfig validates statusRoutes.replaces tags", () => {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("loadCustomFooterConfig validates and normalizes builtInOrder", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-order-"));
+	try {
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "custom-footer.json"),
+			JSON.stringify({
+				builtInOrder: ["context", "cost", "context", "bad-tag"],
+			}),
+		);
+		const loaded = loadCustomFooterConfig({ agentDir });
+		assert.equal(loaded.config.builtInOrder[0], "context");
+		assert.equal(loaded.config.builtInOrder[1], "cost");
+		assert.equal(loaded.config.builtInOrder.length, 13);
+		assert.equal(loaded.warnings.length, 1);
+		assert.ok(loaded.warnings[0].includes("builtInOrder"));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

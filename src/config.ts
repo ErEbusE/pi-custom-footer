@@ -45,6 +45,7 @@ export const DEFAULT_CUSTOM_FOOTER_CONFIG: CustomFooterConfig = {
 	defaultStatusSlot: "status",
 	statusRoutes: {},
 	builtIn: { ...DEFAULT_BUILT_IN_FLAGS },
+	builtInOrder: [...BUILT_IN_TAGS],
 };
 
 type RawRecord = Record<string, unknown>;
@@ -63,7 +64,25 @@ export function cloneDefaultConfig(): CustomFooterConfig {
 		defaultStatusSlot: DEFAULT_CUSTOM_FOOTER_CONFIG.defaultStatusSlot,
 		statusRoutes: {},
 		builtIn: { ...DEFAULT_BUILT_IN_FLAGS },
+		builtInOrder: [...BUILT_IN_TAGS],
 	};
+}
+
+export function normalizeBuiltInOrder(rawOrder: readonly unknown[]): BuiltInTag[] {
+	const result: BuiltInTag[] = [];
+	const seen = new Set<BuiltInTag>();
+	for (const entry of rawOrder) {
+		if (isValidBuiltInTag(entry) && !seen.has(entry)) {
+			seen.add(entry);
+			result.push(entry);
+		}
+	}
+	for (const tag of BUILT_IN_TAGS) {
+		if (!seen.has(tag)) {
+			result.push(tag);
+		}
+	}
+	return result;
 }
 
 export function resolveUserConfigPath(options?: {
@@ -126,6 +145,21 @@ function applyPartialConfig(
 			}
 		} else {
 			warnings.push(`${sourceLabel}.builtIn: expected object`);
+		}
+	}
+
+	if ("builtInOrder" in raw) {
+		if (Array.isArray(raw.builtInOrder)) {
+			for (const entry of raw.builtInOrder) {
+				if (!isValidBuiltInTag(entry)) {
+					warnings.push(
+						`${sourceLabel}.builtInOrder: invalid tag ${JSON.stringify(entry)} (expected one of ${BUILT_IN_TAGS.join(", ")})`,
+					);
+				}
+			}
+			target.builtInOrder = normalizeBuiltInOrder(raw.builtInOrder);
+		} else {
+			warnings.push(`${sourceLabel}.builtInOrder: expected array of BuiltInTag`);
 		}
 	}
 

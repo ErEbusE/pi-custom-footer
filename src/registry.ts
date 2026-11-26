@@ -43,8 +43,8 @@ export const BUILT_IN_TAGS = [
 	"cacheHitRate",
 	"cost",
 	"context",
-	"model",
 	"provider",
+	"model",
 	"thinking",
 ] as const satisfies readonly BuiltInTag[];
 

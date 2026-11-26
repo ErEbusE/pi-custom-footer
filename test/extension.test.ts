@@ -32,6 +32,7 @@ registerHooks({
 				format: "module",
 				source: `
 					const ANSI = /\\x1b\\[[0-9;]*m/g;
+					export function matchesKey(data, key) { return data === key; }
 					export function visibleWidth(t) { return t.replace(ANSI, "").length; }
 					export function truncateToWidth(t, w, ell = "") {
 						if (w <= 0) return "";
@@ -56,7 +57,7 @@ registerHooks({
 
 const { createCustomFooterExtension } = await import("../src/index.ts");
 
-function createMockHarness(options: { cwd: string; mode?: string }) {
+function createMockHarness(options: { cwd: string; mode?: string; customInputScript?: string[] }) {
 	const handlers = new Map<string, Array<(event: any, ctx: any) => void>>();
 	const bus = new Map<string, Set<(data: unknown) => void>>();
 	const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
@@ -81,6 +82,17 @@ function createMockHarness(options: { cwd: string; mode?: string }) {
 
 	const theme = { fg: (_color: string, text: string) => text };
 	const tui = { requestRender: () => { renderRequests++; } };
+	const keybindings = {
+		matches(data: string, action: string) {
+			const map: Record<string, string> = {
+				up: "tui.select.up",
+				down: "tui.select.down",
+				enter: "tui.select.confirm",
+				escape: "tui.select.cancel",
+			};
+			return map[data] === action;
+		},
+	};
 
 	const ctx = {
 		mode: options.mode ?? "tui",
@@ -106,6 +118,16 @@ function createMockHarness(options: { cwd: string; mode?: string }) {
 			},
 			notify(text: string, level = "info") {
 				notifications.push({ text, level });
+			},
+			async custom(factory: any) {
+				let resolved: any;
+				const comp = factory(tui, theme, keybindings, (val: any) => {
+					resolved = val;
+				});
+				for (const key of options.customInputScript ?? []) {
+					comp.handleInput(key);
+				}
+				return resolved;
 			},
 		},
 	};
@@ -267,6 +289,45 @@ test("/custom-footer route, unroute, promote guard reserved keys, broken JSON, a
 		assert.equal(readFileSync(join(agentDir, "custom-footer.json"), "utf8"), "{ invalid");
 
 		h.emitLifecycle("session_shutdown");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("/custom-footer ui applies live preview, reverts on cancel, and persists on save", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-cf-ui-"));
+	try {
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(projectDir, { recursive: true });
+
+		// First: toggle cwd off, then cancel -> footer reverts and no config written
+		const cancelHarness = createMockHarness({
+			cwd: projectDir,
+			customInputScript: ["down", "space", "escape"],
+		});
+		createCustomFooterExtension(cancelHarness.pi, { agentDir, homeDir: root });
+		cancelHarness.emitLifecycle("session_start");
+		const comp = cancelHarness.mountFooter();
+		await cancelHarness.runCommand("custom-footer", "ui");
+		assert.ok(cancelHarness.getRenderRequests() >= 2);
+		assert.ok(comp.render(100)[0].includes("proj"));
+		cancelHarness.emitLifecycle("session_shutdown");
+
+		// Second: toggle cwd off and save -> persisted & reflected in live footer
+		const saveHarness = createMockHarness({
+			cwd: projectDir,
+			customInputScript: ["down", "space", "enter"],
+		});
+		createCustomFooterExtension(saveHarness.pi, { agentDir, homeDir: root });
+		saveHarness.emitLifecycle("session_start");
+		const comp2 = saveHarness.mountFooter();
+		await saveHarness.runCommand("custom-footer", "ui");
+		const saved = JSON.parse(readFileSync(join(agentDir, "custom-footer.json"), "utf8"));
+		assert.equal(saved.builtIn.cwd, false);
+		assert.ok(!comp2.render(100)[0].includes("proj"));
+		saveHarness.emitLifecycle("session_shutdown");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -6,6 +6,7 @@
  */
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { normalizeBuiltInOrder } from "./config.ts";
 import { defaultSlotForBuiltInTag, normalizeReplaces } from "./registry.ts";
 import type {
 	BuiltInTag,
@@ -533,14 +534,24 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			.sort((a, b) => a.order - b.order || a.seq - b.seq || a.sortKey.localeCompare(b.sortKey))
 			.map((fragment) => fragment.rendered);
 
+	const effectiveOrder = normalizeBuiltInOrder(config.builtInOrder);
+
 	// 1. Top line: cwd (git branch) • session name + "top" slot items
 	const topSegments: string[] = [];
+	const defaultTopOrder = ["cwd", "gitBranch", "sessionName"] as const;
+	const topOrder = effectiveOrder.filter(
+		(tag): tag is (typeof defaultTopOrder)[number] =>
+			tag === "cwd" || tag === "gitBranch" || tag === "sessionName",
+	);
+	const isDefaultTopOrder =
+		topOrder.length === defaultTopOrder.length &&
+		topOrder.every((tag, idx) => tag === defaultTopOrder[idx]);
 	const hasTopReplacements =
 		suppressedBuiltInTags.has("cwd") ||
 		suppressedBuiltInTags.has("gitBranch") ||
 		suppressedBuiltInTags.has("sessionName");
 
-	if (!hasTopReplacements) {
+	if (!hasTopReplacements && isDefaultTopOrder) {
 		if (config.builtIn.cwd) {
 			let cwdLabel = sanitizeSingleLine(formatCwd(cwd, homeDir));
 			if (config.builtIn.gitBranch && safeGitBranch) {
@@ -559,26 +570,23 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			}
 		}
 	} else {
-		const cwdAnchors = anchorReplacements.get("cwd");
-		if (cwdAnchors && cwdAnchors.length > 0) {
-			topSegments.push(...sortFragments(cwdAnchors));
-		} else if (config.builtIn.cwd && !suppressedBuiltInTags.has("cwd")) {
-			topSegments.push(applyColor(sanitizeSingleLine(formatCwd(cwd, homeDir)), "dim", false, "dim", theme));
-		}
-
-		const branchAnchors = anchorReplacements.get("gitBranch");
-		if (branchAnchors && branchAnchors.length > 0) {
-			topSegments.push(...sortFragments(branchAnchors));
-		} else if (config.builtIn.gitBranch && !suppressedBuiltInTags.has("gitBranch") && safeGitBranch) {
-			topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
-		}
-
-		const sessionAnchors = anchorReplacements.get("sessionName");
-		if (sessionAnchors && sessionAnchors.length > 0) {
-			topSegments.push(...sortFragments(sessionAnchors));
-		} else if (config.builtIn.sessionName && !suppressedBuiltInTags.has("sessionName") && safeSessionName) {
-			const label = topSegments.length > 0 ? `• ${safeSessionName}` : safeSessionName;
-			topSegments.push(applyColor(label, "dim", false, "dim", theme));
+		for (const tag of topOrder) {
+			const anchors = anchorReplacements.get(tag);
+			if (anchors && anchors.length > 0) {
+				topSegments.push(...sortFragments(anchors));
+				continue;
+			}
+			if (suppressedBuiltInTags.has(tag) || !config.builtIn[tag]) continue;
+			if (tag === "cwd") {
+				topSegments.push(
+					applyColor(sanitizeSingleLine(formatCwd(cwd, homeDir)), "dim", false, "dim", theme),
+				);
+			} else if (tag === "gitBranch" && safeGitBranch) {
+				topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
+			} else if (tag === "sessionName" && safeSessionName) {
+				const label = topSegments.length > 0 ? `• ${safeSessionName}` : safeSessionName;
+				topSegments.push(applyColor(label, "dim", false, "dim", theme));
+			}
 		}
 	}
 
@@ -633,15 +641,23 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		}
 	};
 
-	const statsTagsOrder = [
-		"input",
-		"output",
-		"cacheRead",
-		"cacheWrite",
-		"cacheHitRate",
-		"cost",
-		"context",
-	] as const;
+	const statsTagsOrder = effectiveOrder.filter(
+		(tag): tag is
+			| "input"
+			| "output"
+			| "cacheRead"
+			| "cacheWrite"
+			| "cacheHitRate"
+			| "cost"
+			| "context" =>
+			tag === "input" ||
+			tag === "output" ||
+			tag === "cacheRead" ||
+			tag === "cacheWrite" ||
+			tag === "cacheHitRate" ||
+			tag === "cost" ||
+			tag === "context",
+	);
 
 	const builtInStats: string[] = [];
 	for (const tag of statsTagsOrder) {
@@ -670,13 +686,21 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				: "thinking off"
 			: undefined;
 
+	const defaultRightOrder = ["provider", "model", "thinking"] as const;
+	const rightOrder = effectiveOrder.filter(
+		(tag): tag is (typeof defaultRightOrder)[number] =>
+			tag === "provider" || tag === "model" || tag === "thinking",
+	);
+	const isDefaultRightOrder =
+		rightOrder.length === defaultRightOrder.length &&
+		rightOrder.every((tag, idx) => tag === defaultRightOrder[idx]);
 	const hasRightReplacements =
 		suppressedBuiltInTags.has("provider") ||
 		suppressedBuiltInTags.has("model") ||
 		suppressedBuiltInTags.has("thinking");
 
 	const rightBuiltInParts: string[] = [];
-	if (!hasRightReplacements) {
+	if (!hasRightReplacements && isDefaultRightOrder) {
 		if (config.builtIn.model) {
 			let label = model?.id ?? "no-model";
 			if (thinkingSuffix) {
@@ -696,52 +720,53 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			rightBuiltInParts.push(applyColor(thinkingSuffix, "dim", false, "dim", theme));
 		}
 	} else {
-		const modelAnchors = anchorReplacements.get("model");
-		const modelParts: string[] =
-			modelAnchors && modelAnchors.length > 0
-				? sortFragments(modelAnchors)
-				: config.builtIn.model && !suppressedBuiltInTags.has("model")
-					? [applyColor(model?.id ?? "no-model", "dim", false, "dim", theme)]
-					: [];
-
-		const thinkingAnchors = anchorReplacements.get("thinking");
-		const thinkingParts: string[] =
-			thinkingAnchors && thinkingAnchors.length > 0
-				? sortFragments(thinkingAnchors)
-				: thinkingSuffix && !suppressedBuiltInTags.has("thinking")
-					? [
-							applyColor(
-								modelParts.length > 0 ? `• ${thinkingSuffix}` : thinkingSuffix,
-								"dim",
-								false,
-								"dim",
-								theme,
-							),
-						]
-					: [];
-
-		const coreRight = [...modelParts, ...thinkingParts];
+		const buildRightPieces = (includeBuiltInProvider: boolean): string[] => {
+			const pieces: string[] = [];
+			let hasModelLikeBeforeThinking = false;
+			for (const tag of rightOrder) {
+				const anchors = anchorReplacements.get(tag);
+				if (anchors && anchors.length > 0) {
+					pieces.push(...sortFragments(anchors));
+					if (tag === "model") hasModelLikeBeforeThinking = true;
+					continue;
+				}
+				if (suppressedBuiltInTags.has(tag)) continue;
+				if (tag === "provider") {
+					if (includeBuiltInProvider && config.builtIn.provider && availableProviderCount > 1 && model) {
+						pieces.push(applyColor(`(${model.provider})`, "dim", false, "dim", theme));
+					}
+				} else if (tag === "model") {
+					if (config.builtIn.model) {
+						pieces.push(applyColor(model?.id ?? "no-model", "dim", false, "dim", theme));
+						hasModelLikeBeforeThinking = true;
+					}
+				} else if (tag === "thinking") {
+					if (thinkingSuffix) {
+						const text = hasModelLikeBeforeThinking ? `• ${thinkingSuffix}` : thinkingSuffix;
+						pieces.push(applyColor(text, "dim", false, "dim", theme));
+					}
+				}
+			}
+			return pieces;
+		};
 
 		const providerAnchors = anchorReplacements.get("provider");
-		if (providerAnchors && providerAnchors.length > 0) {
-			rightBuiltInParts.push(...sortFragments(providerAnchors), ...coreRight);
-		} else if (
-			config.builtIn.provider &&
+		const providerNeedsWidthCheck =
+			(!providerAnchors || providerAnchors.length === 0) &&
 			!suppressedBuiltInTags.has("provider") &&
+			config.builtIn.provider &&
 			availableProviderCount > 1 &&
-			model
-		) {
-			const providerPart = applyColor(`(${model.provider})`, "dim", false, "dim", theme);
+			Boolean(model);
+
+		let includeProvider = false;
+		if (providerNeedsWidthCheck) {
+			const withProviderPieces = buildRightPieces(true);
 			const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
-			const candidateRight = [...rightBefore, providerPart, ...coreRight, ...rightAfter].join(" ");
+			const candidateRight = [...rightBefore, ...withProviderPieces, ...rightAfter].join(" ");
 			const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
-			if (leftReserve + helpers.visibleWidth(candidateRight) <= width) {
-				rightBuiltInParts.push(providerPart);
-			}
-			rightBuiltInParts.push(...coreRight);
-		} else {
-			rightBuiltInParts.push(...coreRight);
+			includeProvider = leftReserve + helpers.visibleWidth(candidateRight) <= width;
 		}
+		rightBuiltInParts.push(...buildRightPieces(includeProvider));
 	}
 
 	const rightParts = [...rightBefore, ...rightBuiltInParts, ...rightAfter];

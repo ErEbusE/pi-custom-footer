@@ -12,7 +12,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
 	isReservedKey,
 	loadCustomFooterConfig,
@@ -32,6 +32,12 @@ import {
 	isValidSlot,
 	uninstallGlobalFooterApi,
 } from "./registry.ts";
+import {
+	applyConfiguratorToRawConfig,
+	cloneFooterConfig,
+	createFooterConfiguratorComponent,
+	type ConfiguratorResult,
+} from "./tui.ts";
 import type {
 	CachedSessionStats,
 	CustomFooterConfig,
@@ -73,6 +79,7 @@ function formatHelpText(): string {
 		"",
 		"Subcommands:",
 		"  toggle                           Toggle custom footer on/off for this session (default)",
+		"  ui (or config)                   Open interactive TUI editor with live footer preview",
 		"  status                           Show active slots, routes, warnings, and observed status keys",
 		`  route <key> <${slots}> [order]  Route a setStatus key in user config`,
 		"  unroute <key>                    Remove a saved user status route",
@@ -579,6 +586,62 @@ export function createCustomFooterExtension(
 						"info",
 					);
 				}
+				return;
+			}
+
+			if (sub === "ui" || sub === "config") {
+				if (ctx.mode !== "tui") {
+					ctx.ui.notify("/custom-footer ui requires TUI mode", "error");
+					return;
+				}
+				const snapshot = cloneFooterConfig(config);
+				const result = await ctx.ui.custom<ConfiguratorResult>((tui, theme, keybindings, done) =>
+					createFooterConfiguratorComponent({
+						initialConfig: snapshot,
+						projectConfig: loaded.projectConfig,
+						seenStatusKeys,
+						registeredItems: registry.getItems(),
+						apiStatusRoutes: registry.getStatusRoutes(),
+						tui,
+						theme,
+						keybindings,
+						helpers,
+						matchesKey,
+						onPreviewChange: (previewConfig) => {
+							config = previewConfig;
+							requestFooterRender?.();
+						},
+						done,
+					}),
+				);
+
+				if (!result || result.action === "cancel") {
+					config = snapshot;
+					requestFooterRender?.();
+					ctx.ui.notify("Footer configuration cancelled", "info");
+					return;
+				}
+
+				const patched = patchUserFooterConfig(
+					(raw) => applyConfiguratorToRawConfig(raw, result.config, snapshot),
+					{ agentDir, configDirName, homeDir: deps?.homeDir },
+				);
+
+				if (!patched.ok) {
+					config = snapshot;
+					requestFooterRender?.();
+					ctx.ui.notify(patched.error, "error");
+					return;
+				}
+
+				reloadConfig(ctx);
+				requestFooterRender?.();
+				ctx.ui.notify(
+					loaded.projectConfigExists
+						? `Saved footer config to user file (note: project config ${loaded.projectConfigPath} may override matching keys)`
+						: "Saved footer configuration",
+					"info",
+				);
 				return;
 			}
 

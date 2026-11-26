@@ -238,6 +238,7 @@ pi.events.emit("custom-footer:register", {
 | 命令 | 说明 |
 | :--- | :--- |
 | `/custom-footer` 或 `/custom-footer toggle` | 在当前会话内临时开启/关闭自定义页脚（关闭后恢复 Pi 内置页脚；持久化开关请修改配置文件的 `enabled`） |
+| `/custom-footer ui`（或 `config`） | 打开交互式 TUI 配置面板：实时预览并开关内置项、调整 `builtInOrder` 顺序、切换插件插槽与 `order`，`Enter` 保存、`Esc` 取消还原 |
 | `/custom-footer status` | 显示当前启用状态、默认插槽、已注册页脚项、编程式路由、配置文件路由、当前观察到的 `setStatus` keys 及配置路径/警告 |
 | `/custom-footer route <key> <stats\|right\|top\|status\|hidden> [order]` | 将指定的 `setStatus` key 路由到目标插槽，并持久化保存到**用户全局配置** |
 | `/custom-footer unroute <key>` | 从用户全局配置中移除指定 `setStatus` key 的路由规则 |
@@ -289,7 +290,12 @@ pi.events.emit("custom-footer:register", {
     "model": true,
     "provider": true,
     "thinking": true
-  }
+  },
+  "builtInOrder": [
+    "cwd", "gitBranch", "sessionName",
+    "input", "output", "cacheRead", "cacheWrite", "cacheHitRate", "cost", "context",
+    "provider", "model", "thinking"
+  ]
 }
 ```
 
@@ -302,6 +308,7 @@ pi.events.emit("custom-footer:register", {
   - 顶部行：`cwd`（工作目录）、`gitBranch`（Git 分支）、`sessionName`（会话名称）
   - 统计区：`input`（`↑` 输入 Token）、`output`（`↓` 输出 Token）、`cacheRead`（`R` 缓存读取）、`cacheWrite`（`W` 缓存写入）、`cacheHitRate`（`CH` 最新一轮助手响应缓存命中率）、`cost`（`$` 会话累计费用）、`context`（上下文窗口占用比例与 `(auto)` 标记）
   - 右侧区：`model`（模型 ID）、`provider`（存在多个可用 Provider 且宽度足够时显示 `(<provider>)`）、`thinking`（推理模型的思考等级）
+- `builtInOrder` (`BuiltInTag[]`)：自定义内置项在各自区域（`top` / `stats` / `right`）内的显示顺序，也可通过 `/custom-footer ui` 交互调整。
 
 ---
 
@@ -326,5 +333,6 @@ src/
 ├── registry.ts  # 跨插件注册表、待处理队列与 globalThis Symbol 桥接
 ├── config.ts    # 全局/项目配置加载、校验与原子化持久化写入
 ├── layout.ts    # 会话统计聚合、ANSI 清洗、智能换行与插槽排版引擎
+├── tui.ts       # 交互式 TUI 配置面板与实时预览控制器
 └── index.ts     # Pi 扩展主入口（事件监听、setFooter 生命周期与 /custom-footer 命令）
 ```

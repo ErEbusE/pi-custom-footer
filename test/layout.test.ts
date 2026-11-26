@@ -420,3 +420,44 @@ test("renderFooterLines replaces built-in tags in-place and falls back when empt
 	});
 	assert.ok(fallbackLines[1].includes("↑1.2k ↓300 R500 $0.010 20.0%/100k (auto)"));
 });
+
+test("renderFooterLines respects custom builtInOrder across top, stats, and right zones", () => {
+	const config = cloneDefaultConfig();
+	config.builtInOrder = [
+		"gitBranch",
+		"cwd",
+		"sessionName",
+		"context",
+		"cost",
+		"output",
+		"input",
+		"cacheRead",
+		"cacheWrite",
+		"cacheHitRate",
+		"model",
+		"thinking",
+		"provider",
+	];
+
+	const lines = renderFooterLines({
+		width: 140,
+		theme: plainTheme,
+		helpers: wideAwareHelpers,
+		cwd: "/tmp/app",
+		gitBranch: "main",
+		sessionName: "s1",
+		model: { id: "gpt-5", provider: "openai", reasoning: true, contextWindow: 100000 },
+		thinkingLevel: "high",
+		availableProviderCount: 2,
+		contextUsage: { tokens: 20000, contextWindow: 100000, percent: 20 },
+		autoCompactEnabled: false,
+		sessionStats: { input: 1200, output: 300, cacheRead: 500, cacheWrite: 0, cost: 0.01 },
+		extensionStatuses: new Map(),
+		registeredItems: [],
+		config,
+	});
+
+	assert.equal(lines[0], "(main) /tmp/app • s1");
+	assert.ok(lines[1].startsWith("20.0%/100k $0.010 ↓300 ↑1.2k R500"));
+	assert.ok(lines[1].endsWith("gpt-5 • high (openai)"));
+});

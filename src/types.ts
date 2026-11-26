@@ -162,6 +162,7 @@ export interface CustomFooterConfig {
 	defaultStatusSlot: FooterSlot;
 	statusRoutes: Record<string, StatusRouteConfig>;
 	builtIn: BuiltInFooterFlags;
+	builtInOrder: BuiltInTag[];
 }
 
 export interface CustomFooterApi {
