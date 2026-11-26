@@ -212,7 +212,22 @@ const unroute = api?.routeStatus("my-status-key", {
 | `prefix` | `string` | `""` | 仅在内容非空时附加在前面的前缀 |
 | `suffix` | `string` | `""` | 仅在内容非空时附加在后面的后缀 |
 | `visible` | `boolean` | `true` | 是否显示（设为 `false` 可在不注销的情况下临时隐藏） |
+| `replaces` | `BuiltInTag \| BuiltInTag[]` | `undefined` | 声明在输出非空时原位替换内置页脚项（未显式指定 `slot` 时自动继承首个被替换 tag 所在插槽；输出为空时自动回退显示原生项） |
 | `source` | `string` | `undefined` | 所属插件标识，便于诊断及通过 `unregisterSource(source)` 批量清理 |
+
+**内置页脚 Tag (`BuiltInTag` / `BUILT_IN_TAGS`)：**
+- 顶部行（`top`）：`cwd`、`gitBranch`、`sessionName`
+- 统计区（`stats`）：`input`、`output`、`cacheRead`、`cacheWrite`、`cacheHitRate`、`cost`、`context`
+- 右侧区（`right`）：`provider`、`model`、`thinking`
+
+```ts
+// 示例：同时替换原生输入/输出用量，在原位渲染自定义摘要
+pi.events.emit("custom-footer:register", {
+  id: "my-plugin:io",
+  statusKey: "my-io",
+  replaces: ["input", "output"],
+});
+```
 
 ---
 

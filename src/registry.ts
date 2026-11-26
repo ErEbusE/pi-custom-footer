@@ -8,6 +8,7 @@
  */
 
 import type {
+	BuiltInTag,
 	CustomFooterApi,
 	FooterColor,
 	FooterItemRegistration,
@@ -31,7 +32,47 @@ export const CUSTOM_FOOTER_EVENTS = {
 
 export const FOOTER_SLOTS = ["stats", "right", "top", "status", "hidden"] as const;
 
+export const BUILT_IN_TAGS = [
+	"cwd",
+	"gitBranch",
+	"sessionName",
+	"input",
+	"output",
+	"cacheRead",
+	"cacheWrite",
+	"cacheHitRate",
+	"cost",
+	"context",
+	"model",
+	"provider",
+	"thinking",
+] as const satisfies readonly BuiltInTag[];
+
 const VALID_SLOTS = new Set<FooterSlot>(FOOTER_SLOTS);
+const VALID_BUILT_IN_TAGS = new Set<BuiltInTag>(BUILT_IN_TAGS);
+
+export function isValidBuiltInTag(tag: unknown): tag is BuiltInTag {
+	return typeof tag === "string" && VALID_BUILT_IN_TAGS.has(tag as BuiltInTag);
+}
+
+export function normalizeReplaces(value: unknown): BuiltInTag[] {
+	const rawList = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+	const seen = new Set<BuiltInTag>();
+	const result: BuiltInTag[] = [];
+	for (const entry of rawList) {
+		if (isValidBuiltInTag(entry) && !seen.has(entry)) {
+			seen.add(entry);
+			result.push(entry);
+		}
+	}
+	return result;
+}
+
+export function defaultSlotForBuiltInTag(tag: BuiltInTag): Exclude<FooterSlot, "status" | "hidden"> {
+	if (tag === "cwd" || tag === "gitBranch" || tag === "sessionName") return "top";
+	if (tag === "provider" || tag === "model" || tag === "thinking") return "right";
+	return "stats";
+}
 
 export function isValidSlot(slot: unknown): slot is FooterSlot {
 	return typeof slot === "string" && VALID_SLOTS.has(slot as FooterSlot);
@@ -104,10 +145,13 @@ export class FooterRegistry implements CustomFooterApi {
 		const existing = this.items.get(id);
 		const seq = existing ? existing.item.seq : this.nextSeq++;
 		const generation = this.nextGeneration++;
+		const replaces = Object.freeze(normalizeReplaces(registration.replaces));
+		const defaultSlot: FooterSlot =
+			replaces.length > 0 ? defaultSlotForBuiltInTag(replaces[0]) : "stats";
 
 		const resolved: ResolvedFooterItem = {
 			id,
-			slot: normalizeSlot(registration.slot, "stats"),
+			slot: normalizeSlot(registration.slot, defaultSlot),
 			statusKey:
 				typeof registration.statusKey === "string" && registration.statusKey.trim().length > 0
 					? registration.statusKey.trim()
@@ -121,6 +165,7 @@ export class FooterRegistry implements CustomFooterApi {
 			prefix: typeof registration.prefix === "string" ? registration.prefix : "",
 			suffix: typeof registration.suffix === "string" ? registration.suffix : "",
 			visible: registration.visible !== false,
+			replaces,
 			source:
 				typeof registration.source === "string" && registration.source.trim().length > 0
 					? registration.source.trim()
@@ -181,6 +226,14 @@ export class FooterRegistry implements CustomFooterApi {
 			else if (typeof patch.source === "string") source = patch.source.trim() || undefined;
 		}
 
+		let replaces = existing.replaces;
+		if ("replaces" in patch) {
+			replaces =
+				patch.replaces === undefined
+					? Object.freeze([])
+					: Object.freeze(normalizeReplaces(patch.replaces));
+		}
+
 		const updated: ResolvedFooterItem = {
 			...existing,
 			slot: patch.slot !== undefined ? normalizeSlot(patch.slot, existing.slot) : existing.slot,
@@ -194,6 +247,7 @@ export class FooterRegistry implements CustomFooterApi {
 			prefix: typeof patch.prefix === "string" ? patch.prefix : existing.prefix,
 			suffix: typeof patch.suffix === "string" ? patch.suffix : existing.suffix,
 			visible: typeof patch.visible === "boolean" ? patch.visible : existing.visible,
+			replaces,
 			source,
 		};
 
@@ -228,6 +282,10 @@ export class FooterRegistry implements CustomFooterApi {
 			throw new Error("routeStatus requires a non-empty statusKey");
 		}
 		const key = statusKey.trim();
+		const normalizedReplaces =
+			isRecord(route) && "replaces" in route ? normalizeReplaces(route.replaces) : [];
+		const defaultSlot: FooterSlot =
+			normalizedReplaces.length > 0 ? defaultSlotForBuiltInTag(normalizedReplaces[0]) : "stats";
 		const options: StatusRouteConfig =
 			typeof route === "string"
 				? { slot: normalizeSlot(route, "stats") }
@@ -245,11 +303,12 @@ export class FooterRegistry implements CustomFooterApi {
 								: {}),
 							...(typeof route.prefix === "string" ? { prefix: route.prefix } : {}),
 							...(typeof route.suffix === "string" ? { suffix: route.suffix } : {}),
+							...(normalizedReplaces.length > 0 ? { replaces: normalizedReplaces } : {}),
 						}
-					: { slot: "stats" };
+					: { slot: defaultSlot };
 
 		if (options.slot === undefined) {
-			options.slot = "stats";
+			options.slot = defaultSlot;
 		}
 
 		const generation = this.nextGeneration++;

@@ -102,6 +102,7 @@ function formatStatusReport(
 					(item) =>
 						`  - ${item.id}: slot=${item.slot}, order=${item.order}` +
 						(item.statusKey ? `, statusKey=${item.statusKey}` : "") +
+						(item.replaces.length > 0 ? `, replaces=${item.replaces.join("+")}` : "") +
 						(item.source ? `, source=${item.source}` : "") +
 						(item.visible ? "" : " [hidden]"),
 				)),

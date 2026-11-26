@@ -3,6 +3,7 @@
  */
 
 export {
+	BUILT_IN_TAGS,
 	CUSTOM_FOOTER_API_SYMBOL,
 	CUSTOM_FOOTER_EVENTS,
 	CUSTOM_FOOTER_PENDING_SYMBOL,
@@ -12,6 +13,7 @@ export {
 
 export type {
 	BuiltInFooterFlags,
+	BuiltInTag,
 	CachedSessionStats,
 	CustomFooterApi,
 	CustomFooterConfig,

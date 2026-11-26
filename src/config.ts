@@ -8,9 +8,15 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { FOOTER_SLOTS, isValidSlot } from "./registry.ts";
+import {
+	BUILT_IN_TAGS,
+	FOOTER_SLOTS,
+	isValidBuiltInTag,
+	isValidSlot,
+} from "./registry.ts";
 import type {
 	BuiltInFooterFlags,
+	BuiltInTag,
 	CustomFooterConfig,
 	FooterSlot,
 	StatusRouteConfig,
@@ -189,6 +195,28 @@ function parseRouteConfig(
 	if ("suffix" in value) {
 		if (typeof value.suffix === "string") route.suffix = value.suffix;
 		else warnings.push(`${label}.suffix: expected string`);
+	}
+	if ("replaces" in value) {
+		const rawTags = Array.isArray(value.replaces)
+			? value.replaces
+			: typeof value.replaces === "string"
+				? [value.replaces]
+				: null;
+		if (!rawTags) {
+			warnings.push(`${label}.replaces: expected BuiltInTag string or array`);
+		} else {
+			const valid: BuiltInTag[] = [];
+			for (const entry of rawTags) {
+				if (isValidBuiltInTag(entry)) {
+					if (!valid.includes(entry)) valid.push(entry);
+				} else {
+					warnings.push(
+						`${label}.replaces: invalid tag ${JSON.stringify(entry)} (expected one of ${BUILT_IN_TAGS.join(", ")})`,
+					);
+				}
+			}
+			route.replaces = valid;
+		}
 	}
 	return route;
 }

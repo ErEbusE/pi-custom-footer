@@ -128,3 +128,17 @@ test("registerFooterItem queues before load and stale queued disposer cannot rem
 		resetGlobals();
 	}
 });
+
+test("FooterRegistry normalizes replaces tags and infers default slot when slot is omitted", () => {
+	const registry = new FooterRegistry();
+	registry.register({ id: "git-pill", replaces: "gitBranch", text: "[main*]" });
+	registry.register({ id: "model-pill", replaces: ["model", "thinking", "invalid" as any], text: "Sonnet" });
+
+	assert.equal(registry.get("git-pill")?.slot, "top");
+	assert.deepEqual(registry.get("git-pill")?.replaces, ["gitBranch"]);
+	assert.equal(registry.get("model-pill")?.slot, "right");
+	assert.deepEqual(registry.get("model-pill")?.replaces, ["model", "thinking"]);
+
+	registry.update({ id: "model-pill", replaces: undefined });
+	assert.deepEqual(registry.get("model-pill")?.replaces, []);
+});

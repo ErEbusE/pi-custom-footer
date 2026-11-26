@@ -357,3 +357,66 @@ test("renderFooterLines invokes dynamic render callbacks with frozen sessionStat
 	assert.equal(originalStats.output, 77);
 	assert.ok(lines[1].startsWith("feat/x:77 ↑10 ↓77"));
 });
+
+test("renderFooterLines replaces built-in tags in-place and falls back when empty", () => {
+	const registry = new FooterRegistry();
+	registry.register({
+		id: "custom-io",
+		statusKey: "io-stat",
+		replaces: ["input", "output"],
+	});
+	registry.register({
+		id: "custom-ctx",
+		statusKey: "ctx-stat",
+		replaces: "context",
+	});
+	registry.register({
+		id: "custom-branch",
+		replaces: "gitBranch",
+		text: "(main*)",
+	});
+	registry.register({
+		id: "custom-model",
+		replaces: "model",
+		text: "CustomModel",
+	});
+
+	const base = {
+		width: 140,
+		theme: plainTheme,
+		helpers: wideAwareHelpers,
+		cwd: "/tmp/app",
+		gitBranch: "main",
+		sessionName: "s1",
+		model: { id: "gpt-5", provider: "openai", reasoning: true, contextWindow: 100000 },
+		thinkingLevel: "high",
+		availableProviderCount: 2,
+		contextUsage: { tokens: 20000, contextWindow: 100000, percent: 20 },
+		autoCompactEnabled: true,
+		sessionStats: { input: 1200, output: 300, cacheRead: 500, cacheWrite: 0, cost: 0.01 },
+		registeredItems: registry.getItems(),
+		config: cloneDefaultConfig(),
+	};
+
+	// Active replacements swap in-place at the replaced tag's exact position
+	const activeLines = renderFooterLines({
+		...base,
+		extensionStatuses: new Map([
+			["io-stat", "IO:1.2k/300"],
+			["ctx-stat", "CTX:20%"],
+		]),
+	});
+	assert.equal(activeLines[0], "/tmp/app (main*) • s1");
+	assert.ok(activeLines[1].includes("IO:1.2k/300 R500 $0.010 CTX:20%"));
+	assert.ok(!activeLines[1].includes("↑1.2k"));
+	assert.ok(!activeLines[1].includes("↓300"));
+	assert.ok(!activeLines[1].includes("20.0%/100k"));
+	assert.ok(activeLines[1].endsWith("(openai) CustomModel • high"));
+
+	// Empty statusKey falls back to native built-in rendering
+	const fallbackLines = renderFooterLines({
+		...base,
+		extensionStatuses: new Map(),
+	});
+	assert.ok(fallbackLines[1].includes("↑1.2k ↓300 R500 $0.010 20.0%/100k (auto)"));
+});

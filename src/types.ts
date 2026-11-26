@@ -90,6 +90,8 @@ export interface FooterItemRegistration {
 	suffix?: string;
 	/** Toggle item visibility without unregistering it. Defaults to true. */
 	visible?: boolean;
+	/** Built-in footer tag(s) to replace in-place when this item renders non-empty output. */
+	replaces?: BuiltInTag | BuiltInTag[];
 	/** Optional owning plugin/source identifier for bulk cleanup or diagnostics. */
 	source?: string;
 }
@@ -106,6 +108,7 @@ export interface FooterItemUpdate {
 	prefix?: string;
 	suffix?: string;
 	visible?: boolean;
+	replaces?: BuiltInTag | BuiltInTag[];
 	source?: string;
 }
 
@@ -122,6 +125,7 @@ export interface ResolvedFooterItem {
 	prefix: string;
 	suffix: string;
 	visible: boolean;
+	replaces: readonly BuiltInTag[];
 	source?: string;
 }
 
@@ -132,6 +136,7 @@ export interface StatusRouteConfig {
 	preserveAnsi?: boolean;
 	prefix?: string;
 	suffix?: string;
+	replaces?: BuiltInTag | BuiltInTag[];
 }
 
 export interface BuiltInFooterFlags {
@@ -149,6 +154,8 @@ export interface BuiltInFooterFlags {
 	provider: boolean;
 	thinking: boolean;
 }
+
+export type BuiltInTag = keyof BuiltInFooterFlags;
 
 export interface CustomFooterConfig {
 	enabled: boolean;

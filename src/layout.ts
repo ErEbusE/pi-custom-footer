@@ -6,7 +6,9 @@
  */
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { defaultSlotForBuiltInTag, normalizeReplaces } from "./registry.ts";
 import type {
+	BuiltInTag,
 	CachedSessionStats,
 	CustomFooterConfig,
 	FooterColor,
@@ -420,7 +422,30 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		status: [],
 	};
 
+	const anchorReplacements = new Map<BuiltInTag, OrderedSlotFragment[]>();
+	const suppressedBuiltInTags = new Set<BuiltInTag>();
 	const claimedStatusKeys = new Set<string>();
+
+	const pushAnchorReplacement = (tag: BuiltInTag, fragment: OrderedSlotFragment) => {
+		const list = anchorReplacements.get(tag);
+		if (list) list.push(fragment);
+		else anchorReplacements.set(tag, [fragment]);
+	};
+
+	const attachEvaluatedFragment = (
+		slot: Exclude<FooterSlot, "hidden">,
+		fragment: OrderedSlotFragment,
+		replaces: readonly BuiltInTag[],
+	) => {
+		for (const tag of replaces) {
+			suppressedBuiltInTags.add(tag);
+		}
+		if (replaces.length > 0 && slot === defaultSlotForBuiltInTag(replaces[0])) {
+			pushAnchorReplacement(replaces[0], fragment);
+		} else {
+			slotBuckets[slot].push(fragment);
+		}
+	};
 
 	const resolveStatusOverride = (statusKey: string): StatusRouteConfig | undefined => {
 		const apiRoute = apiStatusRoutes?.get(statusKey);
@@ -440,12 +465,21 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		}
 		if (evaluated.status !== "render" || evaluated.slot === "hidden") continue;
 
-		slotBuckets[evaluated.slot].push({
-			order: evaluated.order,
-			seq: item.seq,
-			sortKey: item.id,
-			rendered: evaluated.text,
-		});
+		const effectiveReplaces =
+			routeOverride && "replaces" in routeOverride
+				? normalizeReplaces(routeOverride.replaces)
+				: item.replaces;
+
+		attachEvaluatedFragment(
+			evaluated.slot,
+			{
+				order: evaluated.order,
+				seq: item.seq,
+				sortKey: item.id,
+				rendered: evaluated.text,
+			},
+			effectiveReplaces,
+		);
 	}
 
 	// Route any native ctx.ui.setStatus(key, text) entries not already claimed
@@ -460,7 +494,12 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		if (typeof rawText !== "string") continue;
 
 		const route = resolveStatusOverride(key);
-		const slot = route?.slot ?? config.defaultStatusSlot;
+		const effectiveReplaces = route && "replaces" in route ? normalizeReplaces(route.replaces) : [];
+		const fallbackSlot =
+			effectiveReplaces.length > 0
+				? defaultSlotForBuiltInTag(effectiveReplaces[0])
+				: config.defaultStatusSlot;
+		const slot = route?.slot ?? fallbackSlot;
 		if (slot === "hidden") continue;
 
 		const formatted = formatSlotText(
@@ -477,12 +516,16 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		if (!formatted) continue;
 
 		const order = route?.order ?? (slot === "status" ? 100 : 200);
-		slotBuckets[slot].push({
-			order,
-			seq: unclaimedSeq++,
-			sortKey: key,
-			rendered: formatted,
-		});
+		attachEvaluatedFragment(
+			slot,
+			{
+				order,
+				seq: unclaimedSeq++,
+				sortKey: key,
+				rendered: formatted,
+			},
+			effectiveReplaces,
+		);
 	}
 
 	const sortFragments = (fragments: OrderedSlotFragment[]): string[] =>
@@ -492,78 +535,134 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 
 	// 1. Top line: cwd (git branch) • session name + "top" slot items
 	const topSegments: string[] = [];
-	if (config.builtIn.cwd) {
-		let cwdLabel = sanitizeSingleLine(formatCwd(cwd, homeDir));
-		if (config.builtIn.gitBranch && safeGitBranch) {
-			cwdLabel += ` (${safeGitBranch})`;
+	const hasTopReplacements =
+		suppressedBuiltInTags.has("cwd") ||
+		suppressedBuiltInTags.has("gitBranch") ||
+		suppressedBuiltInTags.has("sessionName");
+
+	if (!hasTopReplacements) {
+		if (config.builtIn.cwd) {
+			let cwdLabel = sanitizeSingleLine(formatCwd(cwd, homeDir));
+			if (config.builtIn.gitBranch && safeGitBranch) {
+				cwdLabel += ` (${safeGitBranch})`;
+			}
+			if (config.builtIn.sessionName && safeSessionName) {
+				cwdLabel += ` • ${safeSessionName}`;
+			}
+			topSegments.push(applyColor(cwdLabel, "dim", false, "dim", theme));
+		} else {
+			if (config.builtIn.gitBranch && safeGitBranch) {
+				topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
+			}
+			if (config.builtIn.sessionName && safeSessionName) {
+				topSegments.push(applyColor(safeSessionName, "dim", false, "dim", theme));
+			}
 		}
-		if (config.builtIn.sessionName && safeSessionName) {
-			cwdLabel += ` • ${safeSessionName}`;
-		}
-		topSegments.push(applyColor(cwdLabel, "dim", false, "dim", theme));
 	} else {
-		if (config.builtIn.gitBranch && safeGitBranch) {
+		const cwdAnchors = anchorReplacements.get("cwd");
+		if (cwdAnchors && cwdAnchors.length > 0) {
+			topSegments.push(...sortFragments(cwdAnchors));
+		} else if (config.builtIn.cwd && !suppressedBuiltInTags.has("cwd")) {
+			topSegments.push(applyColor(sanitizeSingleLine(formatCwd(cwd, homeDir)), "dim", false, "dim", theme));
+		}
+
+		const branchAnchors = anchorReplacements.get("gitBranch");
+		if (branchAnchors && branchAnchors.length > 0) {
+			topSegments.push(...sortFragments(branchAnchors));
+		} else if (config.builtIn.gitBranch && !suppressedBuiltInTags.has("gitBranch") && safeGitBranch) {
 			topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
 		}
-		if (config.builtIn.sessionName && safeSessionName) {
-			topSegments.push(applyColor(safeSessionName, "dim", false, "dim", theme));
+
+		const sessionAnchors = anchorReplacements.get("sessionName");
+		if (sessionAnchors && sessionAnchors.length > 0) {
+			topSegments.push(...sortFragments(sessionAnchors));
+		} else if (config.builtIn.sessionName && !suppressedBuiltInTags.has("sessionName") && safeSessionName) {
+			const label = topSegments.length > 0 ? `• ${safeSessionName}` : safeSessionName;
+			topSegments.push(applyColor(label, "dim", false, "dim", theme));
 		}
 	}
 
 	const extraTop = sortFragments(slotBuckets.top);
 	topSegments.push(...extraTop);
 
-	// 2. Stats line: built-in usage stats (conceptual order 0) + "stats" slot items
+	// 2. Stats line: built-in usage stats + in-place replacements + "stats" slot items
+	const renderBuiltInStatsTag = (
+		tag: "input" | "output" | "cacheRead" | "cacheWrite" | "cacheHitRate" | "cost" | "context",
+	): string | undefined => {
+		switch (tag) {
+			case "input":
+				return safeStatsSnapshot.input
+					? applyColor(`↑${formatTokens(safeStatsSnapshot.input)}`, "dim", false, "dim", theme)
+					: undefined;
+			case "output":
+				return safeStatsSnapshot.output
+					? applyColor(`↓${formatTokens(safeStatsSnapshot.output)}`, "dim", false, "dim", theme)
+					: undefined;
+			case "cacheRead":
+				return safeStatsSnapshot.cacheRead
+					? applyColor(`R${formatTokens(safeStatsSnapshot.cacheRead)}`, "dim", false, "dim", theme)
+					: undefined;
+			case "cacheWrite":
+				return safeStatsSnapshot.cacheWrite
+					? applyColor(`W${formatTokens(safeStatsSnapshot.cacheWrite)}`, "dim", false, "dim", theme)
+					: undefined;
+			case "cacheHitRate":
+				return (safeStatsSnapshot.cacheRead > 0 || safeStatsSnapshot.cacheWrite > 0) &&
+					typeof safeStatsSnapshot.latestCacheHitRate === "number" &&
+					Number.isFinite(safeStatsSnapshot.latestCacheHitRate)
+					? applyColor(`CH${safeStatsSnapshot.latestCacheHitRate.toFixed(1)}%`, "dim", false, "dim", theme)
+					: undefined;
+			case "cost":
+				return safeStatsSnapshot.cost
+					? applyColor(`$${safeStatsSnapshot.cost.toFixed(3)}`, "dim", false, "dim", theme)
+					: undefined;
+			case "context": {
+				const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
+				const contextPercent =
+					contextUsage?.percent == null ? "?" : contextUsage.percent.toFixed(1);
+				const contextPercentValue = contextUsage?.percent ?? 0;
+				const auto = autoCompactEnabled ? " (auto)" : "";
+				const contextText =
+					contextPercent === "?"
+						? `?/${formatTokens(contextWindow)}${auto}`
+						: `${contextPercent}%/${formatTokens(contextWindow)}${auto}`;
+				const contextColor: FooterColor =
+					contextPercentValue > 90 ? "error" : contextPercentValue > 70 ? "warning" : "dim";
+				return applyColor(contextText, contextColor, false, "dim", theme);
+			}
+		}
+	};
+
+	const statsTagsOrder = [
+		"input",
+		"output",
+		"cacheRead",
+		"cacheWrite",
+		"cacheHitRate",
+		"cost",
+		"context",
+	] as const;
+
 	const builtInStats: string[] = [];
-	if (config.builtIn.input && safeStatsSnapshot.input) {
-		builtInStats.push(applyColor(`↑${formatTokens(safeStatsSnapshot.input)}`, "dim", false, "dim", theme));
-	}
-	if (config.builtIn.output && safeStatsSnapshot.output) {
-		builtInStats.push(applyColor(`↓${formatTokens(safeStatsSnapshot.output)}`, "dim", false, "dim", theme));
-	}
-	if (config.builtIn.cacheRead && safeStatsSnapshot.cacheRead) {
-		builtInStats.push(applyColor(`R${formatTokens(safeStatsSnapshot.cacheRead)}`, "dim", false, "dim", theme));
-	}
-	if (config.builtIn.cacheWrite && safeStatsSnapshot.cacheWrite) {
-		builtInStats.push(applyColor(`W${formatTokens(safeStatsSnapshot.cacheWrite)}`, "dim", false, "dim", theme));
-	}
-	if (
-		config.builtIn.cacheHitRate &&
-		(safeStatsSnapshot.cacheRead > 0 || safeStatsSnapshot.cacheWrite > 0) &&
-		typeof safeStatsSnapshot.latestCacheHitRate === "number" &&
-		Number.isFinite(safeStatsSnapshot.latestCacheHitRate)
-	) {
-		builtInStats.push(
-			applyColor(`CH${safeStatsSnapshot.latestCacheHitRate.toFixed(1)}%`, "dim", false, "dim", theme),
-		);
-	}
-	if (config.builtIn.cost && safeStatsSnapshot.cost) {
-		builtInStats.push(applyColor(`$${safeStatsSnapshot.cost.toFixed(3)}`, "dim", false, "dim", theme));
-	}
-	if (config.builtIn.context) {
-		const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
-		const contextPercent =
-			contextUsage?.percent == null ? "?" : contextUsage.percent.toFixed(1);
-		const contextPercentValue = contextUsage?.percent ?? 0;
-		const auto = autoCompactEnabled ? " (auto)" : "";
-		const contextText =
-			contextPercent === "?"
-				? `?/${formatTokens(contextWindow)}${auto}`
-				: `${contextPercent}%/${formatTokens(contextWindow)}${auto}`;
-		const contextColor: FooterColor =
-			contextPercentValue > 90 ? "error" : contextPercentValue > 70 ? "warning" : "dim";
-		builtInStats.push(applyColor(contextText, contextColor, false, "dim", theme));
+	for (const tag of statsTagsOrder) {
+		const anchors = anchorReplacements.get(tag);
+		if (anchors && anchors.length > 0) {
+			builtInStats.push(...sortFragments(anchors));
+		}
+		if (config.builtIn[tag] && !suppressedBuiltInTags.has(tag)) {
+			const rendered = renderBuiltInStatsTag(tag);
+			if (rendered) builtInStats.push(rendered);
+		}
 	}
 
 	const statsBefore = sortFragments(slotBuckets.stats.filter((item) => item.order < 0));
 	const statsAfter = sortFragments(slotBuckets.stats.filter((item) => item.order >= 0));
 	const statsParts = [...statsBefore, ...builtInStats, ...statsAfter];
 
-	// 3. Right side: "right" slot items (<0) + model/thinking + "right" slot items (>=0)
+	// 3. Right side: "right" slot items (<0) + provider/model/thinking + "right" slot items (>=0)
 	const rightBefore = sortFragments(slotBuckets.right.filter((item) => item.order < 0));
 	const rightAfter = sortFragments(slotBuckets.right.filter((item) => item.order >= 0));
 
-	let modelRight = "";
 	const thinkingSuffix =
 		config.builtIn.thinking && model?.reasoning
 			? thinkingLevel && thinkingLevel !== "off"
@@ -571,30 +670,81 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				: "thinking off"
 			: undefined;
 
-	if (config.builtIn.model) {
-		let label = model?.id ?? "no-model";
-		if (thinkingSuffix) {
-			label = `${label} • ${thinkingSuffix}`;
+	const hasRightReplacements =
+		suppressedBuiltInTags.has("provider") ||
+		suppressedBuiltInTags.has("model") ||
+		suppressedBuiltInTags.has("thinking");
+
+	const rightBuiltInParts: string[] = [];
+	if (!hasRightReplacements) {
+		if (config.builtIn.model) {
+			let label = model?.id ?? "no-model";
+			if (thinkingSuffix) {
+				label = `${label} • ${thinkingSuffix}`;
+			}
+			if (config.builtIn.provider && availableProviderCount > 1 && model) {
+				const withProvider = `(${model.provider}) ${label}`;
+				const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
+				const candidateRight = [...rightBefore, withProvider, ...rightAfter].join(" ");
+				const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
+				if (leftReserve + helpers.visibleWidth(candidateRight) <= width) {
+					label = withProvider;
+				}
+			}
+			rightBuiltInParts.push(applyColor(label, "dim", false, "dim", theme));
+		} else if (thinkingSuffix) {
+			rightBuiltInParts.push(applyColor(thinkingSuffix, "dim", false, "dim", theme));
 		}
-		if (config.builtIn.provider && availableProviderCount > 1 && model) {
-			const withProvider = `(${model.provider}) ${label}`;
+	} else {
+		const modelAnchors = anchorReplacements.get("model");
+		const modelParts: string[] =
+			modelAnchors && modelAnchors.length > 0
+				? sortFragments(modelAnchors)
+				: config.builtIn.model && !suppressedBuiltInTags.has("model")
+					? [applyColor(model?.id ?? "no-model", "dim", false, "dim", theme)]
+					: [];
+
+		const thinkingAnchors = anchorReplacements.get("thinking");
+		const thinkingParts: string[] =
+			thinkingAnchors && thinkingAnchors.length > 0
+				? sortFragments(thinkingAnchors)
+				: thinkingSuffix && !suppressedBuiltInTags.has("thinking")
+					? [
+							applyColor(
+								modelParts.length > 0 ? `• ${thinkingSuffix}` : thinkingSuffix,
+								"dim",
+								false,
+								"dim",
+								theme,
+							),
+						]
+					: [];
+
+		const coreRight = [...modelParts, ...thinkingParts];
+
+		const providerAnchors = anchorReplacements.get("provider");
+		if (providerAnchors && providerAnchors.length > 0) {
+			rightBuiltInParts.push(...sortFragments(providerAnchors), ...coreRight);
+		} else if (
+			config.builtIn.provider &&
+			!suppressedBuiltInTags.has("provider") &&
+			availableProviderCount > 1 &&
+			model
+		) {
+			const providerPart = applyColor(`(${model.provider})`, "dim", false, "dim", theme);
 			const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
-			const candidateRight = [...rightBefore, withProvider, ...rightAfter].join(" ");
+			const candidateRight = [...rightBefore, providerPart, ...coreRight, ...rightAfter].join(" ");
 			const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
 			if (leftReserve + helpers.visibleWidth(candidateRight) <= width) {
-				label = withProvider;
+				rightBuiltInParts.push(providerPart);
 			}
+			rightBuiltInParts.push(...coreRight);
+		} else {
+			rightBuiltInParts.push(...coreRight);
 		}
-		modelRight = applyColor(label, "dim", false, "dim", theme);
-	} else if (thinkingSuffix) {
-		modelRight = applyColor(thinkingSuffix, "dim", false, "dim", theme);
 	}
 
-	const rightParts = [
-		...rightBefore,
-		...(modelRight ? [modelRight] : []),
-		...rightAfter,
-	];
+	const rightParts = [...rightBefore, ...rightBuiltInParts, ...rightAfter];
 	const right = rightParts.join(" ");
 
 	const lines: string[] = [];

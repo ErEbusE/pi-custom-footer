@@ -115,3 +115,25 @@ test("patchUserFooterConfig preserves unknown keys and refuses to overwrite brok
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("loadCustomFooterConfig validates statusRoutes.replaces tags", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-replaces-"));
+	try {
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "custom-footer.json"),
+			JSON.stringify({
+				statusRoutes: {
+					"my-io": { replaces: ["input", "output", "bad-tag"] },
+				},
+			}),
+		);
+		const loaded = loadCustomFooterConfig({ agentDir });
+		assert.deepEqual(loaded.config.statusRoutes["my-io"]?.replaces, ["input", "output"]);
+		assert.equal(loaded.warnings.length, 1);
+		assert.ok(loaded.warnings[0].includes("replaces"));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
