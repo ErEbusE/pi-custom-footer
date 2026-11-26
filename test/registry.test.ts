@@ -129,16 +129,29 @@ test("registerFooterItem queues before load and stale queued disposer cannot rem
 	}
 });
 
-test("FooterRegistry normalizes replaces tags and infers default slot when slot is omitted", () => {
+test("FooterRegistry normalizes replaces tags, tracks slotExplicit, and infers default slot when omitted", () => {
 	const registry = new FooterRegistry();
 	registry.register({ id: "git-pill", replaces: "gitBranch", text: "[main*]" });
-	registry.register({ id: "model-pill", replaces: ["model", "thinking", "invalid" as any], text: "Sonnet" });
+	registry.register({
+		id: "model-pill",
+		replaces: ["model", "thinking", "invalid" as any],
+		text: "Sonnet",
+	});
+	registry.register({ id: "explicit-slot", slot: "stats", replaces: "cost", text: "$0" });
 
 	assert.equal(registry.get("git-pill")?.slot, "top");
+	assert.equal(registry.get("git-pill")?.slotExplicit, false);
 	assert.deepEqual(registry.get("git-pill")?.replaces, ["gitBranch"]);
 	assert.equal(registry.get("model-pill")?.slot, "right");
+	assert.equal(registry.get("model-pill")?.slotExplicit, false);
 	assert.deepEqual(registry.get("model-pill")?.replaces, ["model", "thinking"]);
+	assert.equal(registry.get("explicit-slot")?.slotExplicit, true);
 
 	registry.update({ id: "model-pill", replaces: undefined });
 	assert.deepEqual(registry.get("model-pill")?.replaces, []);
+	assert.equal(registry.get("model-pill")?.slot, "stats");
+
+	registry.routeStatus("replaces-only", { replaces: "cost" });
+	assert.equal(registry.getStatusRoutes().get("replaces-only")?.slot, undefined);
+	assert.deepEqual(registry.getStatusRoutes().get("replaces-only")?.replaces, ["cost"]);
 });

@@ -9,44 +9,56 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+	BUILT_IN_DEFAULTS,
 	BUILT_IN_TAGS,
 	FOOTER_SLOTS,
+	VISIBLE_FOOTER_SLOTS,
 	isValidBuiltInTag,
 	isValidSlot,
+	isVisibleSlot,
+	normalizeReplaces,
 } from "./registry.ts";
 import type {
-	BuiltInFooterFlags,
 	BuiltInTag,
 	CustomFooterConfig,
+	FooterItemConfig,
 	FooterSlot,
+	ResolvedFooterItem,
+	SlotItemConfig,
 	StatusRouteConfig,
+	VisibleFooterSlot,
 } from "./types.ts";
 
 export const CONFIG_FILE_NAME = "custom-footer.json";
 
-export const DEFAULT_BUILT_IN_FLAGS: BuiltInFooterFlags = {
-	cwd: true,
-	gitBranch: true,
-	sessionName: true,
-	input: true,
-	output: true,
-	cacheRead: true,
-	cacheWrite: true,
-	cacheHitRate: true,
-	cost: true,
-	context: true,
-	model: true,
-	provider: true,
-	thinking: true,
-};
-
 export const DEFAULT_CUSTOM_FOOTER_CONFIG: CustomFooterConfig = {
 	enabled: true,
 	defaultStatusSlot: "status",
-	statusRoutes: {},
-	builtIn: { ...DEFAULT_BUILT_IN_FLAGS },
-	builtInOrder: [...BUILT_IN_TAGS],
+	builtIn: {},
+	items: {},
 };
+
+export interface ResolvedBuiltInSpec {
+	tag: BuiltInTag;
+	enabled: boolean;
+	slot: VisibleFooterSlot;
+	order: number;
+}
+
+export interface ResolvedExtensionItemState {
+	enabled: boolean;
+	slot: VisibleFooterSlot;
+	order: number;
+	replaces: readonly BuiltInTag[];
+	override: StatusRouteConfig | undefined;
+	followsAnchorOrder: boolean;
+}
+
+export interface ProjectConfigOverrides {
+	defaultStatusSlot?: FooterSlot;
+	builtIn: Partial<Record<BuiltInTag, SlotItemConfig>>;
+	items: Record<string, FooterItemConfig>;
+}
 
 type RawRecord = Record<string, unknown>;
 
@@ -62,27 +74,183 @@ export function cloneDefaultConfig(): CustomFooterConfig {
 	return {
 		enabled: DEFAULT_CUSTOM_FOOTER_CONFIG.enabled,
 		defaultStatusSlot: DEFAULT_CUSTOM_FOOTER_CONFIG.defaultStatusSlot,
-		statusRoutes: {},
-		builtIn: { ...DEFAULT_BUILT_IN_FLAGS },
-		builtInOrder: [...BUILT_IN_TAGS],
+		builtIn: {},
+		items: {},
 	};
 }
 
-export function normalizeBuiltInOrder(rawOrder: readonly unknown[]): BuiltInTag[] {
-	const result: BuiltInTag[] = [];
-	const seen = new Set<BuiltInTag>();
-	for (const entry of rawOrder) {
-		if (isValidBuiltInTag(entry) && !seen.has(entry)) {
-			seen.add(entry);
-			result.push(entry);
-		}
+export function resolveBuiltInItem(
+	tag: BuiltInTag,
+	config: Pick<CustomFooterConfig, "builtIn">,
+): ResolvedBuiltInSpec {
+	const def = BUILT_IN_DEFAULTS[tag];
+	const override = config.builtIn[tag];
+	return {
+		tag,
+		enabled: override?.enabled ?? true,
+		slot: override?.slot ?? def.slot,
+		order: override?.order ?? def.order,
+	};
+}
+
+/**
+ * Merge programmatic `routeStatus` and config `items` overrides for a footer item.
+ * Precedence (lowest -> highest): apiStatusRoutes[statusKey] < config.items[statusKey] < config.items[id].
+ */
+export function mergeItemOverride(
+	config: Pick<CustomFooterConfig, "items">,
+	apiStatusRoutes: ReadonlyMap<string, StatusRouteConfig> | undefined,
+	id: string | undefined,
+	statusKey: string | undefined,
+): StatusRouteConfig | undefined {
+	const apiRoute = statusKey ? apiStatusRoutes?.get(statusKey) : undefined;
+	const cfgByStatus =
+		statusKey && Object.hasOwn(config.items, statusKey) ? config.items[statusKey] : undefined;
+	const cfgById = id && Object.hasOwn(config.items, id) ? config.items[id] : undefined;
+	if (!apiRoute && !cfgByStatus && !cfgById) return undefined;
+	return {
+		...apiRoute,
+		...cfgByStatus,
+		...cfgById,
+	};
+}
+
+/**
+ * Resolve effective visibility, slot, and order for a registered footer item.
+ * Shared by both layout rendering and TUI configurator for exact WYSIWYG parity.
+ */
+export function resolveRegisteredItemState(
+	item: ResolvedFooterItem,
+	config: Pick<CustomFooterConfig, "builtIn" | "items">,
+	apiStatusRoutes?: ReadonlyMap<string, StatusRouteConfig>,
+): ResolvedExtensionItemState {
+	const override = mergeItemOverride(config, apiStatusRoutes, item.id, item.statusKey);
+	const replaces =
+		override && "replaces" in override ? normalizeReplaces(override.replaces) : item.replaces;
+
+	let enabled: boolean;
+	if (override?.enabled !== undefined) {
+		enabled = override.enabled;
+	} else if (override?.slot === "hidden") {
+		enabled = false;
+	} else if (!item.visible) {
+		enabled = false;
+	} else if (item.slot === "hidden" && !override?.slot) {
+		enabled = false;
+	} else {
+		enabled = true;
 	}
+
+	const anchorSpec = replaces.length > 0 ? resolveBuiltInItem(replaces[0], config) : undefined;
+
+	let slot: VisibleFooterSlot;
+	if (override?.slot && isVisibleSlot(override.slot)) {
+		slot = override.slot;
+	} else if (item.slotExplicit && isVisibleSlot(item.slot)) {
+		slot = item.slot;
+	} else if (anchorSpec) {
+		slot = anchorSpec.slot;
+	} else if (isVisibleSlot(item.slot)) {
+		slot = item.slot;
+	} else {
+		slot = "status";
+	}
+
+	const followsAnchorOrder =
+		Boolean(anchorSpec) && slot === anchorSpec!.slot && override?.order === undefined;
+	const order = override?.order ?? (followsAnchorOrder ? anchorSpec!.order : item.order);
+
+	return {
+		enabled,
+		slot,
+		order,
+		replaces,
+		override,
+		followsAnchorOrder,
+	};
+}
+
+/**
+ * Resolve effective visibility, slot, and order for an unclaimed native
+ * `ctx.ui.setStatus(key, text)` or config-only `items[key]` entry.
+ */
+export function resolveUnclaimedItemState(
+	key: string,
+	config: Pick<CustomFooterConfig, "builtIn" | "items" | "defaultStatusSlot">,
+	apiStatusRoutes?: ReadonlyMap<string, StatusRouteConfig>,
+): ResolvedExtensionItemState {
+	const override = mergeItemOverride(config, apiStatusRoutes, key, key);
+	const replaces =
+		override && "replaces" in override ? normalizeReplaces(override.replaces) : [];
+
+	let enabled: boolean;
+	if (override?.enabled !== undefined) {
+		enabled = override.enabled;
+	} else if (override?.slot === "hidden") {
+		enabled = false;
+	} else if (override?.slot !== undefined) {
+		enabled = true;
+	} else if (replaces.length > 0) {
+		enabled = true;
+	} else {
+		enabled = config.defaultStatusSlot !== "hidden";
+	}
+
+	const anchorSpec = replaces.length > 0 ? resolveBuiltInItem(replaces[0], config) : undefined;
+
+	let slot: VisibleFooterSlot;
+	if (override?.slot && isVisibleSlot(override.slot)) {
+		slot = override.slot;
+	} else if (anchorSpec) {
+		slot = anchorSpec.slot;
+	} else if (isVisibleSlot(config.defaultStatusSlot)) {
+		slot = config.defaultStatusSlot;
+	} else {
+		slot = "status";
+	}
+
+	const followsAnchorOrder =
+		Boolean(anchorSpec) && slot === anchorSpec!.slot && override?.order === undefined;
+	const defaultOrder = slot === "status" ? 100 : 200;
+	const order = override?.order ?? (followsAnchorOrder ? anchorSpec!.order : defaultOrder);
+
+	return {
+		enabled,
+		slot,
+		order,
+		replaces,
+		override,
+		followsAnchorOrder,
+	};
+}
+
+/**
+ * Strip built-in override fields that match defaults so persisted JSON stays
+ * minimal and easy to inspect.
+ */
+export function compactBuiltInConfig(
+	builtIn: Partial<Record<BuiltInTag, SlotItemConfig>>,
+): Partial<Record<BuiltInTag, SlotItemConfig>> {
+	const compacted: Partial<Record<BuiltInTag, SlotItemConfig>> = {};
 	for (const tag of BUILT_IN_TAGS) {
-		if (!seen.has(tag)) {
-			result.push(tag);
+		const raw = builtIn[tag];
+		if (!raw) continue;
+		const def = BUILT_IN_DEFAULTS[tag];
+		const entry: SlotItemConfig = {};
+		if (raw.enabled !== undefined && raw.enabled !== true) {
+			entry.enabled = raw.enabled;
+		}
+		if (raw.slot !== undefined && raw.slot !== def.slot) {
+			entry.slot = raw.slot;
+		}
+		if (raw.order !== undefined && raw.order !== def.order) {
+			entry.order = raw.order;
+		}
+		if (Object.keys(entry).length > 0) {
+			compacted[tag] = entry;
 		}
 	}
-	return result;
+	return compacted;
 }
 
 export function resolveUserConfigPath(options?: {
@@ -106,128 +274,74 @@ export function resolveProjectConfigPath(
 	return join(cwd, configDirName, CONFIG_FILE_NAME);
 }
 
-function applyPartialConfig(
-	target: CustomFooterConfig,
-	raw: unknown,
-	sourceLabel: string,
-	warnings: string[],
-): void {
-	if (!isRecord(raw)) {
-		warnings.push(`${sourceLabel}: expected a JSON object at top level`);
-		return;
-	}
-
-	if ("enabled" in raw) {
-		if (typeof raw.enabled === "boolean") target.enabled = raw.enabled;
-		else warnings.push(`${sourceLabel}.enabled: expected boolean`);
-	}
-
-	if ("defaultStatusSlot" in raw) {
-		if (isValidSlot(raw.defaultStatusSlot)) {
-			target.defaultStatusSlot = raw.defaultStatusSlot;
-		} else {
-			warnings.push(
-				`${sourceLabel}.defaultStatusSlot: expected one of ${FOOTER_SLOTS.join(", ")}`,
-			);
-		}
-	}
-
-	if ("builtIn" in raw) {
-		if (isRecord(raw.builtIn)) {
-			for (const key of Object.keys(DEFAULT_BUILT_IN_FLAGS) as Array<keyof BuiltInFooterFlags>) {
-				if (key in raw.builtIn) {
-					if (typeof raw.builtIn[key] === "boolean") {
-						target.builtIn[key] = raw.builtIn[key] as boolean;
-					} else {
-						warnings.push(`${sourceLabel}.builtIn.${key}: expected boolean`);
-					}
-				}
-			}
-		} else {
-			warnings.push(`${sourceLabel}.builtIn: expected object`);
-		}
-	}
-
-	if ("builtInOrder" in raw) {
-		if (Array.isArray(raw.builtInOrder)) {
-			for (const entry of raw.builtInOrder) {
-				if (!isValidBuiltInTag(entry)) {
-					warnings.push(
-						`${sourceLabel}.builtInOrder: invalid tag ${JSON.stringify(entry)} (expected one of ${BUILT_IN_TAGS.join(", ")})`,
-					);
-				}
-			}
-			target.builtInOrder = normalizeBuiltInOrder(raw.builtInOrder);
-		} else {
-			warnings.push(`${sourceLabel}.builtInOrder: expected array of BuiltInTag`);
-		}
-	}
-
-	if ("statusRoutes" in raw) {
-		if (isRecord(raw.statusRoutes)) {
-			for (const [statusKey, routeValue] of Object.entries(raw.statusRoutes)) {
-				if (isReservedKey(statusKey) || statusKey.trim().length === 0) continue;
-				const parsed = parseRouteConfig(routeValue, `${sourceLabel}.statusRoutes.${statusKey}`, warnings);
-				if (parsed) {
-					target.statusRoutes[statusKey] = {
-						...target.statusRoutes[statusKey],
-						...parsed,
-					};
-				}
-			}
-		} else {
-			warnings.push(`${sourceLabel}.statusRoutes: expected object`);
-		}
-	}
-}
-
-function parseRouteConfig(
-	value: unknown,
+function parseSlotItemFields(
+	value: RawRecord,
 	label: string,
 	warnings: string[],
-): StatusRouteConfig | undefined {
-	if (typeof value === "string") {
-		if (isValidSlot(value)) return { slot: value };
-		warnings.push(`${label}: invalid slot ${JSON.stringify(value)}`);
-		return undefined;
+): SlotItemConfig {
+	const parsed: SlotItemConfig = {};
+	if ("enabled" in value) {
+		if (typeof value.enabled === "boolean") parsed.enabled = value.enabled;
+		else warnings.push(`${label}.enabled: expected boolean`);
 	}
-	if (!isRecord(value)) {
-		warnings.push(`${label}: expected slot string or route config object`);
-		return undefined;
-	}
-
-	const route: StatusRouteConfig = {};
 	if ("slot" in value) {
-		if (isValidSlot(value.slot)) {
-			route.slot = value.slot as FooterSlot;
+		if (isVisibleSlot(value.slot)) {
+			parsed.slot = value.slot;
 		} else {
-			warnings.push(`${label}.slot: expected one of ${FOOTER_SLOTS.join(", ")}`);
+			warnings.push(`${label}.slot: expected one of ${VISIBLE_FOOTER_SLOTS.join(", ")}`);
 		}
 	}
 	if ("order" in value) {
 		if (typeof value.order === "number" && Number.isFinite(value.order)) {
-			route.order = value.order;
+			parsed.order = value.order;
 		} else {
 			warnings.push(`${label}.order: expected finite number`);
 		}
 	}
+	return parsed;
+}
+
+function parseBuiltInEntry(
+	value: unknown,
+	label: string,
+	warnings: string[],
+): SlotItemConfig | undefined {
+	if (!isRecord(value)) {
+		warnings.push(`${label}: expected object { enabled?, slot?, order? }`);
+		return undefined;
+	}
+	return parseSlotItemFields(value, label, warnings);
+}
+
+function parseItemConfig(
+	value: unknown,
+	label: string,
+	warnings: string[],
+): FooterItemConfig | undefined {
+	if (!isRecord(value)) {
+		warnings.push(`${label}: expected object`);
+		return undefined;
+	}
+
+	const item: FooterItemConfig = parseSlotItemFields(value, label, warnings);
+
 	if ("color" in value) {
 		if (typeof value.color === "string" && value.color.trim().length > 0) {
-			route.color = value.color.trim();
+			item.color = value.color.trim();
 		} else {
 			warnings.push(`${label}.color: expected non-empty string`);
 		}
 	}
 	if ("preserveAnsi" in value) {
-		if (typeof value.preserveAnsi === "boolean") route.preserveAnsi = value.preserveAnsi;
+		if (typeof value.preserveAnsi === "boolean") item.preserveAnsi = value.preserveAnsi;
 		else warnings.push(`${label}.preserveAnsi: expected boolean`);
 	}
 	if ("prefix" in value) {
-		if (typeof value.prefix === "string") route.prefix = value.prefix;
+		if (typeof value.prefix === "string") item.prefix = value.prefix;
 		else warnings.push(`${label}.prefix: expected string`);
 	}
 	if ("suffix" in value) {
-		if (typeof value.suffix === "string") route.suffix = value.suffix;
+		if (typeof value.suffix === "string") item.suffix = value.suffix;
 		else warnings.push(`${label}.suffix: expected string`);
 	}
 	if ("replaces" in value) {
@@ -249,10 +363,85 @@ function parseRouteConfig(
 					);
 				}
 			}
-			route.replaces = valid;
+			item.replaces = valid;
 		}
 	}
-	return route;
+	return item;
+}
+
+function applyPartialConfig(
+	target: CustomFooterConfig,
+	raw: unknown,
+	sourceLabel: string,
+	warnings: string[],
+	overridesOut?: ProjectConfigOverrides,
+): void {
+	if (!isRecord(raw)) {
+		warnings.push(`${sourceLabel}: expected a JSON object at top level`);
+		return;
+	}
+
+	if ("enabled" in raw) {
+		if (typeof raw.enabled === "boolean") target.enabled = raw.enabled;
+		else warnings.push(`${sourceLabel}.enabled: expected boolean`);
+	}
+
+	if ("defaultStatusSlot" in raw) {
+		if (isValidSlot(raw.defaultStatusSlot)) {
+			target.defaultStatusSlot = raw.defaultStatusSlot;
+			if (overridesOut) overridesOut.defaultStatusSlot = raw.defaultStatusSlot;
+		} else {
+			warnings.push(
+				`${sourceLabel}.defaultStatusSlot: expected one of ${FOOTER_SLOTS.join(", ")}`,
+			);
+		}
+	}
+
+	if ("builtIn" in raw) {
+		if (isRecord(raw.builtIn)) {
+			for (const [key, entryValue] of Object.entries(raw.builtIn)) {
+				if (isReservedKey(key)) continue;
+				if (!isValidBuiltInTag(key)) {
+					warnings.push(
+						`${sourceLabel}.builtIn: unknown tag ${JSON.stringify(key)} (expected one of ${BUILT_IN_TAGS.join(", ")})`,
+					);
+					continue;
+				}
+				const parsed = parseBuiltInEntry(entryValue, `${sourceLabel}.builtIn.${key}`, warnings);
+				if (parsed) {
+					target.builtIn[key] = {
+						...target.builtIn[key],
+						...parsed,
+					};
+					if (overridesOut) {
+						overridesOut.builtIn[key] = { ...parsed };
+					}
+				}
+			}
+		} else {
+			warnings.push(`${sourceLabel}.builtIn: expected object`);
+		}
+	}
+
+	if ("items" in raw) {
+		if (isRecord(raw.items)) {
+			for (const [itemKey, itemValue] of Object.entries(raw.items)) {
+				if (isReservedKey(itemKey) || itemKey.trim().length === 0) continue;
+				const parsed = parseItemConfig(itemValue, `${sourceLabel}.items.${itemKey}`, warnings);
+				if (parsed) {
+					target.items[itemKey] = {
+						...target.items[itemKey],
+						...parsed,
+					};
+					if (overridesOut) {
+						overridesOut.items[itemKey] = { ...parsed };
+					}
+				}
+			}
+		} else {
+			warnings.push(`${sourceLabel}.items: expected object`);
+		}
+	}
 }
 
 function readJsonFile(
@@ -297,7 +486,7 @@ export interface LoadedConfigResult {
 	userConfigExists: boolean;
 	projectConfigPath?: string;
 	projectConfigExists: boolean;
-	projectConfig?: CustomFooterConfig;
+	projectOverrides?: ProjectConfigOverrides;
 }
 
 export function loadCustomFooterConfig(options?: {
@@ -320,13 +509,12 @@ export function loadCustomFooterConfig(options?: {
 		applyPartialConfig(config, userRaw, userConfigPath, warnings);
 	}
 
-	let projectConfig: CustomFooterConfig | undefined;
+	let projectOverrides: ProjectConfigOverrides | undefined;
 	if (projectConfigPath) {
 		const projectRaw = readJsonFile(projectConfigPath, warnings);
 		if (projectRaw !== undefined) {
-			projectConfig = cloneDefaultConfig();
-			applyPartialConfig(projectConfig, projectRaw, projectConfigPath, []);
-			applyPartialConfig(config, projectRaw, projectConfigPath, warnings);
+			projectOverrides = { builtIn: {}, items: {} };
+			applyPartialConfig(config, projectRaw, projectConfigPath, warnings, projectOverrides);
 		}
 	}
 
@@ -337,7 +525,7 @@ export function loadCustomFooterConfig(options?: {
 		userConfigExists,
 		projectConfigPath,
 		projectConfigExists,
-		projectConfig,
+		projectOverrides,
 	};
 }
 
@@ -350,7 +538,13 @@ export function saveUserFooterConfig(
 	},
 ): string {
 	const filePath = resolveUserConfigPath(options);
-	writeJsonAtomic(filePath, config);
+	const sanitized: CustomFooterConfig = {
+		enabled: config.enabled,
+		defaultStatusSlot: config.defaultStatusSlot,
+		builtIn: compactBuiltInConfig(config.builtIn),
+		items: config.items,
+	};
+	writeJsonAtomic(filePath, sanitized);
 	return filePath;
 }
 

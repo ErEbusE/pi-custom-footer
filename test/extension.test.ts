@@ -222,7 +222,11 @@ test("extension lifecycle installs footer, handles events, and survives shutdown
 
 		h.emitLifecycle("session_start");
 		assert.ok(getCustomFooterApi());
-		h.pi.events.emit(CUSTOM_FOOTER_EVENTS.register, { id: "after-restart", text: "ok", slot: "stats" });
+		h.pi.events.emit(CUSTOM_FOOTER_EVENTS.register, {
+			id: "after-restart",
+			text: "ok",
+			slot: "stats",
+		});
 		assert.ok(getCustomFooterApi()?.getItems().some((item) => item.id === "after-restart"));
 
 		h.emitLifecycle("session_shutdown");
@@ -252,7 +256,7 @@ test("disabled custom footer does not clobber another plugin's footer", () => {
 	}
 });
 
-test("/custom-footer route, unroute, promote guard reserved keys, broken JSON, and project overrides", async () => {
+test("/custom-footer supports toggle, status, reload, and help with clean CLI surface", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-cf-cmd-"));
 	try {
 		const agentDir = join(root, "agent");
@@ -261,32 +265,37 @@ test("/custom-footer route, unroute, promote guard reserved keys, broken JSON, a
 		mkdirSync(join(projectDir, ".pi"), { recursive: true });
 		writeFileSync(
 			join(projectDir, ".pi", "custom-footer.json"),
-			JSON.stringify({ statusRoutes: { "output-speed": { slot: "status" } } }),
+			JSON.stringify({
+				builtIn: { cost: { slot: "top", order: 40 } },
+				items: { "output-speed": { slot: "stats", order: 55 } },
+			}),
 		);
 
 		const h = createMockHarness({ cwd: projectDir });
 		createCustomFooterExtension(h.pi, { agentDir, homeDir: root });
 		h.emitLifecycle("session_start");
 
-		// Reserved key rejection
-		await h.runCommand("custom-footer", "route __proto__ stats");
-		assert.equal(h.notifications.at(-1)?.level, "warning");
+		// status reports builtIn overrides & configured item overrides
+		await h.runCommand("custom-footer", "status");
+		const statusText = h.notifications.at(-1)?.text ?? "";
+		assert.ok(statusText.includes("cost: slot=top, order=40"));
+		assert.ok(statusText.includes("output-speed: slot=stats, order=55"));
 
-		// Route warns when project config overrides user config
-		await h.runCommand("custom-footer", "route output-speed stats 100");
-		assert.equal(h.notifications.at(-1)?.level, "warning");
-		assert.ok(h.notifications.at(-1)?.text.includes("project config"));
+		// help lists only the streamlined commands
+		await h.runCommand("custom-footer", "help");
+		const helpText = h.notifications.at(-1)?.text ?? "";
+		assert.ok(helpText.includes("toggle"));
+		assert.ok(helpText.includes("ui (or config)"));
+		assert.ok(helpText.includes("status"));
+		assert.ok(helpText.includes("reload"));
+		assert.ok(!helpText.includes("unroute"));
+		assert.ok(!helpText.includes("promote"));
 
-		// Promote updates user config cleanly
-		await h.runCommand("custom-footer", "promote on");
-		const savedUser = JSON.parse(readFileSync(join(agentDir, "custom-footer.json"), "utf8"));
-		assert.equal(savedUser.defaultStatusSlot, "stats");
-
-		// Broken JSON refuses to overwrite user config
-		writeFileSync(join(agentDir, "custom-footer.json"), "{ invalid");
-		await h.runCommand("custom-footer", "promote off");
-		assert.equal(h.notifications.at(-1)?.level, "error");
-		assert.equal(readFileSync(join(agentDir, "custom-footer.json"), "utf8"), "{ invalid");
+		// toggle disables then re-enables footer for the session
+		await h.runCommand("custom-footer", "");
+		assert.equal(h.setFooterCalls.at(-1), undefined);
+		await h.runCommand("custom-footer", "toggle");
+		assert.equal(typeof h.setFooterCalls.at(-1), "function");
 
 		h.emitLifecycle("session_shutdown");
 	} finally {
@@ -294,7 +303,7 @@ test("/custom-footer route, unroute, promote guard reserved keys, broken JSON, a
 	}
 });
 
-test("/custom-footer ui applies live preview, reverts on cancel, and persists on save", async () => {
+test("/custom-footer ui applies live preview, moves built-ins across slots, reverts on cancel, and guards broken JSON", async () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-cf-ui-"));
 	try {
 		const agentDir = join(root, "agent");
@@ -315,19 +324,35 @@ test("/custom-footer ui applies live preview, reverts on cancel, and persists on
 		assert.ok(comp.render(100)[0].includes("proj"));
 		cancelHarness.emitLifecycle("session_shutdown");
 
-		// Second: toggle cwd off and save -> persisted & reflected in live footer
+		// Second: move cwd from top -> stats with `+` and save -> persisted & reflected in live footer
 		const saveHarness = createMockHarness({
 			cwd: projectDir,
-			customInputScript: ["down", "space", "enter"],
+			customInputScript: ["down", "+", "enter"],
 		});
 		createCustomFooterExtension(saveHarness.pi, { agentDir, homeDir: root });
 		saveHarness.emitLifecycle("session_start");
 		const comp2 = saveHarness.mountFooter();
 		await saveHarness.runCommand("custom-footer", "ui");
 		const saved = JSON.parse(readFileSync(join(agentDir, "custom-footer.json"), "utf8"));
-		assert.equal(saved.builtIn.cwd, false);
-		assert.ok(!comp2.render(100)[0].includes("proj"));
+		assert.equal(saved.builtIn.cwd.slot, "stats");
+		const linesAfterSave = comp2.render(120);
+		assert.ok(!linesAfterSave[0].includes("proj"));
+		assert.ok(linesAfterSave[1].includes("proj"));
 		saveHarness.emitLifecycle("session_shutdown");
+
+		// Third: broken JSON refuses to overwrite and reverts live config
+		const brokenRaw = "{ broken";
+		writeFileSync(join(agentDir, "custom-footer.json"), brokenRaw);
+		const brokenHarness = createMockHarness({
+			cwd: projectDir,
+			customInputScript: ["down", "space", "enter"],
+		});
+		createCustomFooterExtension(brokenHarness.pi, { agentDir, homeDir: root });
+		brokenHarness.emitLifecycle("session_start");
+		await brokenHarness.runCommand("custom-footer", "ui");
+		assert.equal(brokenHarness.notifications.at(-1)?.level, "error");
+		assert.equal(readFileSync(join(agentDir, "custom-footer.json"), "utf8"), brokenRaw);
+		brokenHarness.emitLifecycle("session_shutdown");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -1,13 +1,19 @@
 /**
- * Footer formatting, usage aggregation, slot resolution, and layout engine.
+ * Footer formatting, usage aggregation, unified slot resolution, and layout engine.
  *
- * Replicates Pi's native footer layout (and pi-token-speed's smart stats-line
- * wrapping) while allowing plugins and status routes to mount into any slot.
+ * Replicates Pi's native footer layout (and smart stats-line wrapping) while
+ * treating built-in tags, registered items, and native setStatus keys as
+ * first-class peers in a single unified slot + order pipeline.
  */
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { normalizeBuiltInOrder } from "./config.ts";
-import { defaultSlotForBuiltInTag, normalizeReplaces } from "./registry.ts";
+import {
+	resolveBuiltInItem,
+	resolveRegisteredItemState,
+	resolveUnclaimedItemState,
+	type ResolvedBuiltInSpec,
+} from "./config.ts";
+import { BUILT_IN_TAGS } from "./registry.ts";
 import type {
 	BuiltInTag,
 	CachedSessionStats,
@@ -16,12 +22,12 @@ import type {
 	FooterContextUsageLike,
 	FooterModelLike,
 	FooterRenderContext,
-	FooterSlot,
 	FooterThemeLike,
 	ResolvedFooterItem,
 	SessionUsageTotals,
 	StatusRouteConfig,
 	TuiTextHelpers,
+	VisibleFooterSlot,
 } from "./types.ts";
 
 const ANSI_SGR_PATTERN = /\x1b\[[0-9;]*m/;
@@ -273,9 +279,25 @@ type OrderedSlotFragment = {
 	rendered: string;
 };
 
+type UnifiedSlotEntry =
+	| {
+			kind: "builtin";
+			tag: BuiltInTag;
+			order: number;
+			seq: number;
+			sortKey: string;
+	  }
+	| {
+			kind: "item";
+			order: number;
+			seq: number;
+			sortKey: string;
+			rendered: string;
+	  };
+
 function formatSlotText(
 	rawText: string,
-	slot: Exclude<FooterSlot, "hidden">,
+	slot: VisibleFooterSlot,
 	options: {
 		color?: FooterColor;
 		preserveAnsi?: boolean;
@@ -297,62 +319,6 @@ function formatSlotText(
 	const prefix = options.prefix ? sanitizeAffix(options.prefix) : "";
 	const suffix = options.suffix ? sanitizeAffix(options.suffix) : "";
 	return `${prefix}${colored}${suffix}`;
-}
-
-type EvaluatedItemResult =
-	| { status: "render"; slot: FooterSlot; order: number; text: string }
-	| { status: "empty" }
-	| { status: "thrown" };
-
-function evaluateRegisteredItem(
-	item: ResolvedFooterItem,
-	renderCtx: FooterRenderContext,
-	statusRouteOverride: StatusRouteConfig | undefined,
-): EvaluatedItemResult {
-	if (!item.visible) return { status: "empty" };
-
-	const slot = statusRouteOverride?.slot ?? item.slot;
-	if (slot === "hidden") return { status: "empty" };
-
-	let rawText: string | undefined;
-	if (item.render) {
-		try {
-			const result = item.render(renderCtx);
-			if (Array.isArray(result)) {
-				rawText = result.filter((part) => typeof part === "string" && part.length > 0).join(" ");
-			} else if (typeof result === "string") {
-				rawText = result;
-			}
-		} catch {
-			return { status: "thrown" };
-		}
-	} else if (item.statusKey) {
-		rawText = renderCtx.extensionStatuses.get(item.statusKey) ?? item.text;
-	} else {
-		rawText = item.text;
-	}
-
-	if (typeof rawText !== "string") return { status: "empty" };
-
-	const formatted = formatSlotText(
-		rawText,
-		slot,
-		{
-			color: statusRouteOverride?.color ?? item.color,
-			preserveAnsi: statusRouteOverride?.preserveAnsi ?? item.preserveAnsi,
-			prefix: statusRouteOverride?.prefix ?? item.prefix,
-			suffix: statusRouteOverride?.suffix ?? item.suffix,
-		},
-		renderCtx.theme,
-	);
-	if (!formatted) return { status: "empty" };
-
-	return {
-		status: "render",
-		slot,
-		order: statusRouteOverride?.order ?? item.order,
-		text: formatted,
-	};
 }
 
 export interface RenderFooterInput {
@@ -400,7 +366,17 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 
 	const safeGitBranch = gitBranch ? sanitizeSingleLine(gitBranch) : null;
 	const safeSessionName = sessionName ? sanitizeSingleLine(sessionName) : undefined;
-	const safeStatsSnapshot = { ...sessionStats };
+	const safeStatsSnapshot: SessionUsageTotals & { latestCacheHitRate?: number } = Object.freeze({
+		input: finiteNumber(sessionStats.input),
+		output: finiteNumber(sessionStats.output),
+		cacheRead: finiteNumber(sessionStats.cacheRead),
+		cacheWrite: finiteNumber(sessionStats.cacheWrite),
+		cost: finiteNumber(sessionStats.cost),
+		...(typeof sessionStats.latestCacheHitRate === "number" &&
+		Number.isFinite(sessionStats.latestCacheHitRate)
+			? { latestCacheHitRate: sessionStats.latestCacheHitRate }
+			: {}),
+	});
 
 	const renderCtx: FooterRenderContext = {
 		width,
@@ -412,79 +388,109 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		thinkingLevel,
 		availableProviderCount,
 		contextUsage,
-		sessionStats: Object.freeze({ ...sessionStats }),
+		sessionStats: safeStatsSnapshot,
 		extensionStatuses,
 	};
 
-	const slotBuckets: Record<Exclude<FooterSlot, "hidden">, OrderedSlotFragment[]> = {
+	// 1. Resolve all 13 built-in items into their effective slot, order, and enabled state.
+	const resolvedBuiltIns = new Map<BuiltInTag, ResolvedBuiltInSpec>();
+	for (const tag of BUILT_IN_TAGS) {
+		resolvedBuiltIns.set(tag, resolveBuiltInItem(tag, config));
+	}
+
+	const slotEntries: Record<VisibleFooterSlot, UnifiedSlotEntry[]> = {
 		top: [],
 		stats: [],
 		right: [],
 		status: [],
 	};
-
-	const anchorReplacements = new Map<BuiltInTag, OrderedSlotFragment[]>();
 	const suppressedBuiltInTags = new Set<BuiltInTag>();
+	const anchorReplacements = new Map<BuiltInTag, OrderedSlotFragment[]>();
 	const claimedStatusKeys = new Set<string>();
 
-	const pushAnchorReplacement = (tag: BuiltInTag, fragment: OrderedSlotFragment) => {
-		const list = anchorReplacements.get(tag);
-		if (list) list.push(fragment);
-		else anchorReplacements.set(tag, [fragment]);
-	};
-
-	const attachEvaluatedFragment = (
-		slot: Exclude<FooterSlot, "hidden">,
+	const attachExtensionFragment = (
+		slot: VisibleFooterSlot,
 		fragment: OrderedSlotFragment,
 		replaces: readonly BuiltInTag[],
+		followsAnchorOrder: boolean,
 	) => {
 		for (const tag of replaces) {
 			suppressedBuiltInTags.add(tag);
 		}
-		if (replaces.length > 0 && slot === defaultSlotForBuiltInTag(replaces[0])) {
-			pushAnchorReplacement(replaces[0], fragment);
+		if (replaces.length > 0 && followsAnchorOrder) {
+			const anchorTag = replaces[0];
+			const existing = anchorReplacements.get(anchorTag);
+			if (existing) existing.push(fragment);
+			else anchorReplacements.set(anchorTag, [fragment]);
 		} else {
-			slotBuckets[slot].push(fragment);
+			slotEntries[slot].push({
+				kind: "item",
+				order: fragment.order,
+				seq: fragment.seq,
+				sortKey: fragment.sortKey,
+				rendered: fragment.rendered,
+			});
 		}
 	};
 
-	const resolveStatusOverride = (statusKey: string): StatusRouteConfig | undefined => {
-		const apiRoute = apiStatusRoutes?.get(statusKey);
-		const cfgRoute = Object.hasOwn(config.statusRoutes, statusKey)
-			? config.statusRoutes[statusKey]
-			: undefined;
-		if (!apiRoute && !cfgRoute) return undefined;
-		return { ...apiRoute, ...cfgRoute };
-	};
-
+	// 2. Evaluate registered footer items.
 	for (const item of registeredItems) {
-		const routeOverride = item.statusKey ? resolveStatusOverride(item.statusKey) : undefined;
-		const evaluated = evaluateRegisteredItem(item, renderCtx, routeOverride);
-
-		if (item.statusKey && evaluated.status !== "thrown") {
-			claimedStatusKeys.add(item.statusKey);
+		const resolved = resolveRegisteredItemState(item, config, apiStatusRoutes);
+		if (!resolved.enabled) {
+			if (item.statusKey) claimedStatusKeys.add(item.statusKey);
+			continue;
 		}
-		if (evaluated.status !== "render" || evaluated.slot === "hidden") continue;
 
-		const effectiveReplaces =
-			routeOverride && "replaces" in routeOverride
-				? normalizeReplaces(routeOverride.replaces)
-				: item.replaces;
+		let rawText: string | undefined;
+		let threw = false;
+		if (item.render) {
+			try {
+				const result = item.render(renderCtx);
+				if (Array.isArray(result)) {
+					rawText = result.filter((part) => typeof part === "string" && part.length > 0).join(" ");
+				} else if (typeof result === "string") {
+					rawText = result;
+				}
+			} catch {
+				threw = true;
+			}
+		} else if (item.statusKey) {
+			rawText = extensionStatuses.get(item.statusKey) ?? item.text;
+		} else {
+			rawText = item.text;
+		}
 
-		attachEvaluatedFragment(
-			evaluated.slot,
+		if (threw) continue;
+		if (item.statusKey) claimedStatusKeys.add(item.statusKey);
+		if (typeof rawText !== "string") continue;
+
+		const formatted = formatSlotText(
+			rawText,
+			resolved.slot,
 			{
-				order: evaluated.order,
-				seq: item.seq,
-				sortKey: item.id,
-				rendered: evaluated.text,
+				color: resolved.override?.color ?? item.color,
+				preserveAnsi: resolved.override?.preserveAnsi ?? item.preserveAnsi,
+				prefix: resolved.override?.prefix ?? item.prefix,
+				suffix: resolved.override?.suffix ?? item.suffix,
 			},
-			effectiveReplaces,
+			theme,
+		);
+		if (!formatted) continue;
+
+		attachExtensionFragment(
+			resolved.slot,
+			{
+				order: resolved.order,
+				seq: 1000 + item.seq,
+				sortKey: item.id,
+				rendered: formatted,
+			},
+			resolved.replaces,
+			resolved.followsAnchorOrder,
 		);
 	}
 
-	// Route any native ctx.ui.setStatus(key, text) entries not already claimed
-	// by a registered item.
+	// 3. Evaluate unclaimed native ctx.ui.setStatus(key, text) entries.
 	const unclaimedKeys = Array.from(extensionStatuses.keys())
 		.filter((key) => !claimedStatusKeys.has(key))
 		.sort((a, b) => a.localeCompare(b));
@@ -494,110 +500,81 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		const rawText = extensionStatuses.get(key);
 		if (typeof rawText !== "string") continue;
 
-		const route = resolveStatusOverride(key);
-		const effectiveReplaces = route && "replaces" in route ? normalizeReplaces(route.replaces) : [];
-		const fallbackSlot =
-			effectiveReplaces.length > 0
-				? defaultSlotForBuiltInTag(effectiveReplaces[0])
-				: config.defaultStatusSlot;
-		const slot = route?.slot ?? fallbackSlot;
-		if (slot === "hidden") continue;
+		const resolved = resolveUnclaimedItemState(key, config, apiStatusRoutes);
+		if (!resolved.enabled) continue;
 
 		const formatted = formatSlotText(
 			rawText,
-			slot,
+			resolved.slot,
 			{
-				color: route?.color,
-				preserveAnsi: route?.preserveAnsi,
-				prefix: route?.prefix,
-				suffix: route?.suffix,
+				color: resolved.override?.color,
+				preserveAnsi: resolved.override?.preserveAnsi,
+				prefix: resolved.override?.prefix,
+				suffix: resolved.override?.suffix,
 			},
 			theme,
 		);
 		if (!formatted) continue;
 
-		const order = route?.order ?? (slot === "status" ? 100 : 200);
-		attachEvaluatedFragment(
-			slot,
+		attachExtensionFragment(
+			resolved.slot,
 			{
-				order,
+				order: resolved.order,
 				seq: unclaimedSeq++,
 				sortKey: key,
 				rendered: formatted,
 			},
-			effectiveReplaces,
+			resolved.replaces,
+			resolved.followsAnchorOrder,
 		);
 	}
 
+	// 4. Insert all built-in tags into their effective slots.
+	for (let i = 0; i < BUILT_IN_TAGS.length; i++) {
+		const tag = BUILT_IN_TAGS[i];
+		const spec = resolvedBuiltIns.get(tag)!;
+		slotEntries[spec.slot].push({
+			kind: "builtin",
+			tag,
+			order: spec.order,
+			seq: i,
+			sortKey: tag,
+		});
+	}
+
 	const sortFragments = (fragments: OrderedSlotFragment[]): string[] =>
-		fragments
+		[...fragments]
 			.sort((a, b) => a.order - b.order || a.seq - b.seq || a.sortKey.localeCompare(b.sortKey))
 			.map((fragment) => fragment.rendered);
 
-	const effectiveOrder = normalizeBuiltInOrder(config.builtInOrder);
+	const sortSlotEntries = (entries: UnifiedSlotEntry[]): UnifiedSlotEntry[] =>
+		[...entries].sort(
+			(a, b) => a.order - b.order || a.seq - b.seq || a.sortKey.localeCompare(b.sortKey),
+		);
 
-	// 1. Top line: cwd (git branch) • session name + "top" slot items
-	const topSegments: string[] = [];
-	const defaultTopOrder = ["cwd", "gitBranch", "sessionName"] as const;
-	const topOrder = effectiveOrder.filter(
-		(tag): tag is (typeof defaultTopOrder)[number] =>
-			tag === "cwd" || tag === "gitBranch" || tag === "sessionName",
-	);
-	const isDefaultTopOrder =
-		topOrder.length === defaultTopOrder.length &&
-		topOrder.every((tag, idx) => tag === defaultTopOrder[idx]);
-	const hasTopReplacements =
-		suppressedBuiltInTags.has("cwd") ||
-		suppressedBuiltInTags.has("gitBranch") ||
-		suppressedBuiltInTags.has("sessionName");
-
-	if (!hasTopReplacements && isDefaultTopOrder) {
-		if (config.builtIn.cwd) {
-			let cwdLabel = sanitizeSingleLine(formatCwd(cwd, homeDir));
-			if (config.builtIn.gitBranch && safeGitBranch) {
-				cwdLabel += ` (${safeGitBranch})`;
-			}
-			if (config.builtIn.sessionName && safeSessionName) {
-				cwdLabel += ` • ${safeSessionName}`;
-			}
-			topSegments.push(applyColor(cwdLabel, "dim", false, "dim", theme));
-		} else {
-			if (config.builtIn.gitBranch && safeGitBranch) {
-				topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
-			}
-			if (config.builtIn.sessionName && safeSessionName) {
-				topSegments.push(applyColor(safeSessionName, "dim", false, "dim", theme));
-			}
-		}
-	} else {
-		for (const tag of topOrder) {
-			const anchors = anchorReplacements.get(tag);
-			if (anchors && anchors.length > 0) {
-				topSegments.push(...sortFragments(anchors));
-				continue;
-			}
-			if (suppressedBuiltInTags.has(tag) || !config.builtIn[tag]) continue;
-			if (tag === "cwd") {
-				topSegments.push(
-					applyColor(sanitizeSingleLine(formatCwd(cwd, homeDir)), "dim", false, "dim", theme),
-				);
-			} else if (tag === "gitBranch" && safeGitBranch) {
-				topSegments.push(applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme));
-			} else if (tag === "sessionName" && safeSessionName) {
-				const label = topSegments.length > 0 ? `• ${safeSessionName}` : safeSessionName;
-				topSegments.push(applyColor(label, "dim", false, "dim", theme));
-			}
-		}
-	}
-
-	const extraTop = sortFragments(slotBuckets.top);
-	topSegments.push(...extraTop);
-
-	// 2. Stats line: built-in usage stats + in-place replacements + "stats" slot items
-	const renderBuiltInStatsTag = (
-		tag: "input" | "output" | "cacheRead" | "cacheWrite" | "cacheHitRate" | "cost" | "context",
+	// Context-adaptive renderer for any built-in tag in any slot.
+	const renderBuiltInTag = (
+		tag: BuiltInTag,
+		ctx: {
+			slot: VisibleFooterSlot;
+			hasPrecedingInSlot: boolean;
+			hasModelBeforeInSlot: boolean;
+			includeProvider: boolean;
+		},
 	): string | undefined => {
 		switch (tag) {
+			case "cwd":
+				return applyColor(sanitizeSingleLine(formatCwd(cwd, homeDir)), "dim", false, "dim", theme);
+			case "gitBranch":
+				return safeGitBranch
+					? applyColor(`(${safeGitBranch})`, "dim", false, "dim", theme)
+					: undefined;
+			case "sessionName": {
+				if (!safeSessionName) return undefined;
+				const label =
+					ctx.slot === "top" && ctx.hasPrecedingInSlot ? `• ${safeSessionName}` : safeSessionName;
+				return applyColor(label, "dim", false, "dim", theme);
+			}
 			case "input":
 				return safeStatsSnapshot.input
 					? applyColor(`↑${formatTokens(safeStatsSnapshot.input)}`, "dim", false, "dim", theme)
@@ -638,161 +615,113 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 					contextPercentValue > 90 ? "error" : contextPercentValue > 70 ? "warning" : "dim";
 				return applyColor(contextText, contextColor, false, "dim", theme);
 			}
+			case "provider":
+				return ctx.includeProvider && availableProviderCount > 1 && model
+					? applyColor(`(${model.provider})`, "dim", false, "dim", theme)
+					: undefined;
+			case "model":
+				return applyColor(model?.id ?? "no-model", "dim", false, "dim", theme);
+			case "thinking": {
+				if (!model?.reasoning) return undefined;
+				const suffix =
+					thinkingLevel && thinkingLevel !== "off" ? thinkingLevel : "thinking off";
+				const text = ctx.hasModelBeforeInSlot ? `• ${suffix}` : suffix;
+				return applyColor(text, "dim", false, "dim", theme);
+			}
 		}
 	};
 
-	const statsTagsOrder = effectiveOrder.filter(
-		(tag): tag is
-			| "input"
-			| "output"
-			| "cacheRead"
-			| "cacheWrite"
-			| "cacheHitRate"
-			| "cost"
-			| "context" =>
-			tag === "input" ||
-			tag === "output" ||
-			tag === "cacheRead" ||
-			tag === "cacheWrite" ||
-			tag === "cacheHitRate" ||
-			tag === "cost" ||
-			tag === "context",
-	);
+	// Unified renderer for any visible slot.
+	const renderSlot = (
+		slot: VisibleFooterSlot,
+		options?: { includeProvider?: boolean },
+	): string[] => {
+		const sorted = sortSlotEntries(slotEntries[slot]);
+		const parts: string[] = [];
+		let seenModelInSlot = false;
 
-	const builtInStats: string[] = [];
-	for (const tag of statsTagsOrder) {
-		const anchors = anchorReplacements.get(tag);
-		if (anchors && anchors.length > 0) {
-			builtInStats.push(...sortFragments(anchors));
-		}
-		if (config.builtIn[tag] && !suppressedBuiltInTags.has(tag)) {
-			const rendered = renderBuiltInStatsTag(tag);
-			if (rendered) builtInStats.push(rendered);
-		}
-	}
-
-	const statsBefore = sortFragments(slotBuckets.stats.filter((item) => item.order < 0));
-	const statsAfter = sortFragments(slotBuckets.stats.filter((item) => item.order >= 0));
-	const statsParts = [...statsBefore, ...builtInStats, ...statsAfter];
-
-	// 3. Right side: "right" slot items (<0) + provider/model/thinking + "right" slot items (>=0)
-	const rightBefore = sortFragments(slotBuckets.right.filter((item) => item.order < 0));
-	const rightAfter = sortFragments(slotBuckets.right.filter((item) => item.order >= 0));
-
-	const thinkingSuffix =
-		config.builtIn.thinking && model?.reasoning
-			? thinkingLevel && thinkingLevel !== "off"
-				? thinkingLevel
-				: "thinking off"
-			: undefined;
-
-	const defaultRightOrder = ["provider", "model", "thinking"] as const;
-	const rightOrder = effectiveOrder.filter(
-		(tag): tag is (typeof defaultRightOrder)[number] =>
-			tag === "provider" || tag === "model" || tag === "thinking",
-	);
-	const isDefaultRightOrder =
-		rightOrder.length === defaultRightOrder.length &&
-		rightOrder.every((tag, idx) => tag === defaultRightOrder[idx]);
-	const hasRightReplacements =
-		suppressedBuiltInTags.has("provider") ||
-		suppressedBuiltInTags.has("model") ||
-		suppressedBuiltInTags.has("thinking");
-
-	const rightBuiltInParts: string[] = [];
-	if (!hasRightReplacements && isDefaultRightOrder) {
-		if (config.builtIn.model) {
-			let label = model?.id ?? "no-model";
-			if (thinkingSuffix) {
-				label = `${label} • ${thinkingSuffix}`;
+		for (const entry of sorted) {
+			if (entry.kind === "item") {
+				parts.push(entry.rendered);
+				continue;
 			}
-			if (config.builtIn.provider && availableProviderCount > 1 && model) {
-				const withProvider = `(${model.provider}) ${label}`;
-				const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
-				const candidateRight = [...rightBefore, withProvider, ...rightAfter].join(" ");
-				const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
-				if (leftReserve + helpers.visibleWidth(candidateRight) <= width) {
-					label = withProvider;
-				}
+
+			const anchors = anchorReplacements.get(entry.tag);
+			if (anchors && anchors.length > 0) {
+				parts.push(...sortFragments(anchors));
+				if (entry.tag === "model") seenModelInSlot = true;
 			}
-			rightBuiltInParts.push(applyColor(label, "dim", false, "dim", theme));
-		} else if (thinkingSuffix) {
-			rightBuiltInParts.push(applyColor(thinkingSuffix, "dim", false, "dim", theme));
+
+			const spec = resolvedBuiltIns.get(entry.tag)!;
+			if (!spec.enabled || suppressedBuiltInTags.has(entry.tag)) {
+				continue;
+			}
+
+			const rendered = renderBuiltInTag(entry.tag, {
+				slot,
+				hasPrecedingInSlot: parts.length > 0,
+				hasModelBeforeInSlot: seenModelInSlot,
+				includeProvider: slot === "right" ? (options?.includeProvider ?? true) : true,
+			});
+			if (rendered) {
+				parts.push(rendered);
+				if (entry.tag === "model") seenModelInSlot = true;
+			}
 		}
+
+		return parts;
+	};
+
+	// 5. Render each slot through the unified pipeline.
+	const topParts = renderSlot("top");
+	const statsParts = renderSlot("stats");
+
+	const providerSpec = resolvedBuiltIns.get("provider")!;
+	const providerNeedsRightWidthCheck =
+		providerSpec.slot === "right" &&
+		providerSpec.enabled &&
+		!suppressedBuiltInTags.has("provider") &&
+		!(anchorReplacements.get("provider")?.length) &&
+		availableProviderCount > 1 &&
+		Boolean(model);
+
+	let rightParts: string[];
+	if (providerNeedsRightWidthCheck) {
+		const candidateWithProvider = renderSlot("right", { includeProvider: true });
+		const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
+		const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
+		const fitsWithProvider =
+			leftReserve + helpers.visibleWidth(candidateWithProvider.join(" ")) <= width;
+		rightParts = fitsWithProvider
+			? candidateWithProvider
+			: renderSlot("right", { includeProvider: false });
 	} else {
-		const buildRightPieces = (includeBuiltInProvider: boolean): string[] => {
-			const pieces: string[] = [];
-			let hasModelLikeBeforeThinking = false;
-			for (const tag of rightOrder) {
-				const anchors = anchorReplacements.get(tag);
-				if (anchors && anchors.length > 0) {
-					pieces.push(...sortFragments(anchors));
-					if (tag === "model") hasModelLikeBeforeThinking = true;
-					continue;
-				}
-				if (suppressedBuiltInTags.has(tag)) continue;
-				if (tag === "provider") {
-					if (includeBuiltInProvider && config.builtIn.provider && availableProviderCount > 1 && model) {
-						pieces.push(applyColor(`(${model.provider})`, "dim", false, "dim", theme));
-					}
-				} else if (tag === "model") {
-					if (config.builtIn.model) {
-						pieces.push(applyColor(model?.id ?? "no-model", "dim", false, "dim", theme));
-						hasModelLikeBeforeThinking = true;
-					}
-				} else if (tag === "thinking") {
-					if (thinkingSuffix) {
-						const text = hasModelLikeBeforeThinking ? `• ${thinkingSuffix}` : thinkingSuffix;
-						pieces.push(applyColor(text, "dim", false, "dim", theme));
-					}
-				}
-			}
-			return pieces;
-		};
-
-		const providerAnchors = anchorReplacements.get("provider");
-		const providerNeedsWidthCheck =
-			(!providerAnchors || providerAnchors.length === 0) &&
-			!suppressedBuiltInTags.has("provider") &&
-			config.builtIn.provider &&
-			availableProviderCount > 1 &&
-			Boolean(model);
-
-		let includeProvider = false;
-		if (providerNeedsWidthCheck) {
-			const withProviderPieces = buildRightPieces(true);
-			const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
-			const candidateRight = [...rightBefore, ...withProviderPieces, ...rightAfter].join(" ");
-			const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
-			includeProvider = leftReserve + helpers.visibleWidth(candidateRight) <= width;
-		}
-		rightBuiltInParts.push(...buildRightPieces(includeProvider));
+		rightParts = renderSlot("right", { includeProvider: true });
 	}
 
-	const rightParts = [...rightBefore, ...rightBuiltInParts, ...rightAfter];
-	const right = rightParts.join(" ");
+	const statusParts = renderSlot("status");
 
+	// 6. Assemble output lines.
 	const lines: string[] = [];
-	if (topSegments.length > 0) {
+	if (topParts.length > 0) {
 		lines.push(
 			helpers.truncateToWidth(
-				topSegments.join(" "),
+				topParts.join(" "),
 				width,
 				applyColor("...", "dim", false, "dim", theme),
 			),
 		);
 	}
 
+	const right = rightParts.join(" ");
 	if (statsParts.length > 0 || right.length > 0) {
 		lines.push(...buildStatsLines(statsParts, right, width, helpers));
 	}
 
-	// 4. Bottom status line: remaining extension statuses + "status" slot items
-	const bottomStatuses = sortFragments(slotBuckets.status);
-	if (bottomStatuses.length > 0) {
+	if (statusParts.length > 0) {
 		lines.push(
 			helpers.truncateToWidth(
-				bottomStatuses.join(" "),
+				statusParts.join(" "),
 				width,
 				applyColor("...", "dim", false, "dim", theme),
 			),

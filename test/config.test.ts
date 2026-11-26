@@ -5,8 +5,10 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	cloneDefaultConfig,
+	compactBuiltInConfig,
 	loadCustomFooterConfig,
 	patchUserFooterConfig,
+	resolveBuiltInItem,
 	saveUserFooterConfig,
 } from "../src/config.ts";
 
@@ -22,18 +24,24 @@ test("loadCustomFooterConfig merges user and project configs and reports warning
 			join(agentDir, "custom-footer.json"),
 			JSON.stringify({
 				defaultStatusSlot: "stats",
-				statusRoutes: {
-					"output-speed": { slot: "stats", order: 100 },
-					"codex-compact": "right",
+				builtIn: {
+					cost: { enabled: false, slot: "top", order: 40 },
+					unknownTag: { enabled: false },
 				},
-				builtIn: { cost: false },
+				items: {
+					"output-speed": { slot: "stats", order: 55 },
+					"codex-compact": { slot: "right", order: 10 },
+				},
 			}),
 		);
 
 		writeFileSync(
 			join(projectDir, ".pi", "custom-footer.json"),
 			JSON.stringify({
-				statusRoutes: {
+				builtIn: {
+					cost: { enabled: true },
+				},
+				items: {
 					"codex-compact": { slot: "stats", order: 90 },
 				},
 				defaultStatusSlot: "invalid-slot",
@@ -47,31 +55,52 @@ test("loadCustomFooterConfig merges user and project configs and reports warning
 		});
 
 		assert.equal(loaded.config.defaultStatusSlot, "stats");
-		assert.equal(loaded.config.builtIn.cost, false);
-		assert.equal(loaded.config.builtIn.input, true);
-		assert.deepEqual(loaded.config.statusRoutes["output-speed"], { slot: "stats", order: 100 });
-		assert.deepEqual(loaded.config.statusRoutes["codex-compact"], { slot: "stats", order: 90 });
+		// Project enabled=true merged over user slot="top", order=40
+		assert.deepEqual(resolveBuiltInItem("cost", loaded.config), {
+			tag: "cost",
+			enabled: true,
+			slot: "top",
+			order: 40,
+		});
+		assert.deepEqual(resolveBuiltInItem("input", loaded.config), {
+			tag: "input",
+			enabled: true,
+			slot: "stats",
+			order: 10,
+		});
+		assert.deepEqual(loaded.config.items["output-speed"], { slot: "stats", order: 55 });
+		assert.deepEqual(loaded.config.items["codex-compact"], { slot: "stats", order: 90 });
 		assert.equal(loaded.projectConfigExists, true);
-		assert.equal(loaded.warnings.length, 1);
-		assert.ok(loaded.warnings[0].includes("defaultStatusSlot"));
+		assert.equal(loaded.projectOverrides?.defaultStatusSlot, undefined);
+		assert.deepEqual(loaded.projectOverrides?.builtIn.cost, { enabled: true });
+		assert.deepEqual(loaded.projectOverrides?.items["codex-compact"], { slot: "stats", order: 90 });
+		assert.equal(loaded.warnings.length, 2);
+		assert.ok(loaded.warnings.some((w) => w.includes("unknownTag")));
+		assert.ok(loaded.warnings.some((w) => w.includes("defaultStatusSlot")));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
 
-test("saveUserFooterConfig round-trips configuration", () => {
+test("saveUserFooterConfig compacts built-in defaults and round-trips configuration", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-save-"));
 	try {
 		const agentDir = join(root, "agent");
 		const cfg = cloneDefaultConfig();
 		cfg.defaultStatusSlot = "stats";
-		cfg.statusRoutes["output-speed"] = { slot: "stats", order: 50 };
+		cfg.builtIn.cost = { slot: "top", order: 40 };
+		cfg.builtIn.input = { enabled: true, slot: "stats", order: 10 }; // matches defaults -> stripped
+		cfg.items["output-speed"] = { slot: "stats", order: 55, enabled: true };
 
 		const savedPath = saveUserFooterConfig(cfg, { agentDir });
+		const rawSaved = JSON.parse(readFileSync(savedPath, "utf8")) as Record<string, unknown>;
+		assert.deepEqual(rawSaved.builtIn, { cost: { slot: "top", order: 40 } });
+
 		const reloaded = loadCustomFooterConfig({ agentDir });
 		assert.equal(savedPath, reloaded.userConfigPath);
 		assert.equal(reloaded.warnings.length, 0);
-		assert.deepEqual(reloaded.config, cfg);
+		assert.deepEqual(reloaded.config.builtIn, compactBuiltInConfig(cfg.builtIn));
+		assert.deepEqual(reloaded.config.items, cfg.items);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -86,7 +115,7 @@ test("patchUserFooterConfig preserves unknown keys and refuses to overwrite brok
 
 		writeFileSync(
 			cfgPath,
-			JSON.stringify({ customNote: "keep-me", statusRoutes: { existing: { slot: "top" } } }),
+			JSON.stringify({ customNote: "keep-me", items: { existing: { slot: "top" } } }),
 		);
 		const okRes = patchUserFooterConfig(
 			(raw) => {
@@ -116,7 +145,7 @@ test("patchUserFooterConfig preserves unknown keys and refuses to overwrite brok
 	}
 });
 
-test("loadCustomFooterConfig validates statusRoutes.replaces tags", () => {
+test("loadCustomFooterConfig validates visible slots and items.replaces tags", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-replaces-"));
 	try {
 		const agentDir = join(root, "agent");
@@ -124,37 +153,22 @@ test("loadCustomFooterConfig validates statusRoutes.replaces tags", () => {
 		writeFileSync(
 			join(agentDir, "custom-footer.json"),
 			JSON.stringify({
-				statusRoutes: {
-					"my-io": { replaces: ["input", "output", "bad-tag"] },
+				builtIn: {
+					cost: { slot: "hidden", order: "bad" },
+				},
+				items: {
+					"my-io": { replaces: ["input", "output", "bad-tag"], slot: "hidden" },
 				},
 			}),
 		);
 		const loaded = loadCustomFooterConfig({ agentDir });
-		assert.deepEqual(loaded.config.statusRoutes["my-io"]?.replaces, ["input", "output"]);
-		assert.equal(loaded.warnings.length, 1);
-		assert.ok(loaded.warnings[0].includes("replaces"));
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-test("loadCustomFooterConfig validates and normalizes builtInOrder", () => {
-	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-order-"));
-	try {
-		const agentDir = join(root, "agent");
-		mkdirSync(agentDir, { recursive: true });
-		writeFileSync(
-			join(agentDir, "custom-footer.json"),
-			JSON.stringify({
-				builtInOrder: ["context", "cost", "context", "bad-tag"],
-			}),
-		);
-		const loaded = loadCustomFooterConfig({ agentDir });
-		assert.equal(loaded.config.builtInOrder[0], "context");
-		assert.equal(loaded.config.builtInOrder[1], "cost");
-		assert.equal(loaded.config.builtInOrder.length, 13);
-		assert.equal(loaded.warnings.length, 1);
-		assert.ok(loaded.warnings[0].includes("builtInOrder"));
+		assert.deepEqual(loaded.config.items["my-io"]?.replaces, ["input", "output"]);
+		assert.equal(loaded.config.items["my-io"]?.slot, undefined);
+		assert.equal(loaded.config.builtIn.cost?.slot, undefined);
+		assert.equal(loaded.config.builtIn.cost?.order, undefined);
+		assert.equal(loaded.warnings.length, 4);
+		assert.ok(loaded.warnings.some((w) => w.includes("replaces")));
+		assert.ok(loaded.warnings.some((w) => w.includes("builtIn.cost.slot")));
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

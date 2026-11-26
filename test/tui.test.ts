@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cloneDefaultConfig } from "../src/config.ts";
+import { cloneDefaultConfig, resolveBuiltInItem } from "../src/config.ts";
+import { FooterRegistry } from "../src/registry.ts";
 import {
+	CONFIGURATOR_HELP_TEXT,
 	applyConfiguratorToRawConfig,
 	createFooterConfiguratorComponent,
 	type ConfiguratorResult,
 } from "../src/tui.ts";
-import type { FooterThemeLike, TuiTextHelpers } from "../src/types.ts";
+import type { CustomFooterConfig, FooterThemeLike, TuiTextHelpers } from "../src/types.ts";
 
 const plainTheme: FooterThemeLike = {
 	fg(_color: string, text: string): string {
@@ -36,15 +38,31 @@ function createKeybindings() {
 	};
 }
 
-test("TUI configurator toggles built-in flags, reorders tags within a zone, and updates live preview", () => {
-	const previews: Array<{ cost: boolean; statsOrder: string[] }> = [];
+function moveToRow(
+	comp: ReturnType<typeof createFooterConfiguratorComponent>,
+	predicate: (row: ReturnType<typeof comp.controller.getRows>[number]) => boolean,
+): void {
+	const rows = comp.controller.getRows();
+	const targetIdx = rows.findIndex(predicate);
+	assert.ok(targetIdx >= 0, "target row not found");
+	while (comp.controller.selectedIndex < targetIdx) comp.handleInput("down");
+	while (comp.controller.selectedIndex > targetIdx) comp.handleInput("up");
+	assert.equal(comp.controller.selectedIndex, targetIdx);
+}
+
+test("TUI configurator displays clear help guide, moves built-ins via +/-, and interleaves extensions via ←/→", () => {
+	const previews: CustomFooterConfig[] = [];
 	let renderCount = 0;
 	let finished: ConfiguratorResult | undefined;
+
+	const registry = new FooterRegistry();
+	// Pure render/text item without statusKey should also be editable in TUI
+	registry.register({ id: "pure-ext", slot: "stats", order: 100, text: "[PURE]" });
 
 	const comp = createFooterConfiguratorComponent({
 		initialConfig: cloneDefaultConfig(),
 		seenStatusKeys: new Set(["build-status"]),
-		registeredItems: [],
+		registeredItems: registry.getItems(),
 		apiStatusRoutes: new Map(),
 		tui: {
 			requestRender() {
@@ -56,69 +74,133 @@ test("TUI configurator toggles built-in flags, reorders tags within a zone, and 
 		helpers: simpleHelpers,
 		matchesKey: (data, key) => data === key,
 		onPreviewChange(cfg) {
-			previews.push({
-				cost: cfg.builtIn.cost,
-				statsOrder: cfg.builtInOrder.filter(
-					(t) =>
-						t === "input" ||
-						t === "output" ||
-						t === "cacheRead" ||
-						t === "cacheWrite" ||
-						t === "cacheHitRate" ||
-						t === "cost" ||
-						t === "context",
-				),
-			});
+			previews.push(cfg);
 		},
 		done(res) {
 			finished = res;
 		},
 	});
 
-	// Row 0 is defaultStatusSlot; rows 1..3 are top; row 4 is input, ..., row 9 is cost, row 10 is context
-	const rows = comp.controller.getRows();
-	const costIdx = rows.findIndex((r) => r.kind === "builtin" && r.tag === "cost");
-	assert.ok(costIdx > 0);
-	for (let i = 0; i < costIdx; i++) comp.handleInput("down");
+	// Rendered output shows 4 slot headers and the unambiguous help bar
+	const wideLines = comp.render(120);
+	assert.equal(wideLines.at(-1), CONFIGURATOR_HELP_TEXT);
+	assert.equal(
+		CONFIGURATOR_HELP_TEXT,
+		"↑/↓ move • ←/→ reorder • +/- slot • Space toggle • r reset • Enter save • Esc cancel",
+	);
+	assert.ok(wideLines.some((line) => line.includes("── top ──")));
+	assert.ok(wideLines.some((line) => line.includes("── stats ──")));
 
-	// Toggle cost OFF and move it earlier twice (before cacheWrite)
+	// On defaultStatusSlot (row 0), both ←/→ and +/- cycle defaultStatusSlot
+	assert.equal(comp.controller.selectedIndex, 0);
+	comp.handleInput("right"); // status -> hidden
+	assert.equal(comp.controller.getWorkingConfig().defaultStatusSlot, "hidden");
+	comp.handleInput("-"); // hidden -> status
+	assert.equal(comp.controller.getWorkingConfig().defaultStatusSlot, "status");
+
+	// Navigation skips non-selectable header rows
+	comp.handleInput("down");
+	const firstAfterDefault = comp.controller.getRows()[comp.controller.selectedIndex];
+	assert.equal(firstAfterDefault.kind, "builtin");
+	assert.equal(firstAfterDefault.tag, "cwd");
+
+	// Select built-in `cost` (in stats), toggle OFF with Space, then move to `right` with `+`
+	moveToRow(comp, (r) => r.kind === "builtin" && r.tag === "cost");
 	comp.handleInput("space");
-	comp.handleInput("[");
-	comp.handleInput("[");
-	assert.equal(previews.at(-1)?.cost, false);
-	const statsOrder = previews.at(-1)?.statsOrder ?? [];
-	assert.ok(statsOrder.indexOf("cost") < statsOrder.indexOf("cacheHitRate"));
-	assert.ok(statsOrder.indexOf("cost") < statsOrder.indexOf("cacheWrite"));
+	assert.equal(resolveBuiltInItem("cost", previews.at(-1)!).enabled, false);
+	assert.equal(resolveBuiltInItem("cost", previews.at(-1)!).slot, "stats");
 
-	// Verify rendered output fits terminal width
-	const lines = comp.render(50);
-	assert.ok(lines.length > 0);
-	for (const line of lines) {
+	// Press `+` to move `cost` from stats -> right; cursor must follow `cost` into right!
+	comp.handleInput("+");
+	const followedRow = comp.controller.getRows()[comp.controller.selectedIndex];
+	assert.equal(followedRow.kind, "builtin");
+	assert.equal(followedRow.tag, "cost");
+	assert.equal(followedRow.slot, "right");
+	assert.equal(followedRow.enabled, false); // Space toggle state preserved across slot moves
+
+	// Reorder `cost` earlier inside `right` using `←` (before `thinking`)
+	comp.handleInput("left");
+	const rightTags = comp.controller
+		.getRows()
+		.filter((r) => r.kind === "builtin" && r.slot === "right")
+		.map((r) => r.tag);
+	assert.ok(rightTags.indexOf("cost") < rightTags.indexOf("thinking"));
+
+	// Reorder pure registered item `pure-ext` earlier with `←` so it interleaves before `context` in stats
+	moveToRow(comp, (r) => r.kind === "item" && r.key === "pure-ext");
+	comp.handleInput("left");
+	const statsOrderKeys = comp.controller
+		.getRows()
+		.filter((r) => (r.kind === "builtin" || r.kind === "item") && r.slot === "stats")
+		.map((r) => (r.kind === "builtin" ? r.tag : r.key));
+	assert.ok(statsOrderKeys.indexOf("pure-ext") < statsOrderKeys.indexOf("context"));
+
+	// Move unclaimed `build-status` from status -> top via `=` (unshifted `+`), then toggle OFF
+	moveToRow(comp, (r) => r.kind === "item" && r.key === "build-status");
+	comp.handleInput("=");
+	const movedExt = comp.controller.getRows()[comp.controller.selectedIndex];
+	assert.equal(movedExt.kind, "item");
+	assert.equal(movedExt.key, "build-status");
+	assert.equal(movedExt.slot, "top");
+	comp.handleInput("space");
+	assert.equal(comp.controller.getWorkingConfig().items["build-status"]?.enabled, false);
+	assert.equal(comp.controller.getWorkingConfig().items["build-status"]?.slot, "top");
+
+	// Narrow render fits within terminal width
+	const narrowLines = comp.render(50);
+	assert.ok(narrowLines.length > 0);
+	for (const line of narrowLines) {
 		assert.ok(line.length <= 50);
 	}
-
-	// Move to extension row (last row), cycle slot and adjust order
-	const extIdx = comp.controller.getRows().findIndex((r) => r.kind === "status-route" && r.key === "build-status");
-	while (comp.controller.selectedIndex < extIdx) comp.handleInput("down");
-	comp.handleInput("right"); // status -> hidden -> ... wait: status -> hidden (index 3 -> 4)
-	comp.handleInput("right"); // hidden -> stats (wraps to 0)
-	comp.handleInput("["); // order 200 -> 190
 
 	comp.handleInput("enter");
 	assert.equal(finished?.action, "save");
 	if (finished?.action === "save") {
-		assert.equal(finished.config.builtIn.cost, false);
-		assert.equal(finished.config.statusRoutes["build-status"]?.slot, "stats");
-		assert.equal(finished.config.statusRoutes["build-status"]?.order, 190);
+		assert.equal(finished.config.builtIn.cost?.enabled, false);
+		assert.equal(finished.config.builtIn.cost?.slot, "right");
+		assert.equal(finished.config.items["build-status"]?.slot, "top");
+		assert.equal(finished.config.items["build-status"]?.enabled, false);
+		assert.ok(
+			(finished.config.items["pure-ext"]?.order ?? 999) <
+				(finished.config.builtIn.context?.order ?? 70),
+		);
 	}
-	assert.ok(renderCount >= 5);
+	assert.ok(renderCount >= 6);
 });
 
-test("TUI configurator cancel returns cancel action and reset clears edits", () => {
+test("TUI configurator handles tied orders cleanly when reordering with ←/→", () => {
+	const cfg = cloneDefaultConfig();
+	cfg.items["ext-a"] = { slot: "status", order: 100 };
+	cfg.items["ext-b"] = { slot: "status", order: 100 };
+
+	const comp = createFooterConfiguratorComponent({
+		initialConfig: cfg,
+		seenStatusKeys: new Set(["ext-a", "ext-b"]),
+		registeredItems: [],
+		apiStatusRoutes: new Map(),
+		tui: { requestRender() {} },
+		theme: plainTheme,
+		keybindings: createKeybindings(),
+		helpers: simpleHelpers,
+		matchesKey: (data, key) => data === key,
+		onPreviewChange() {},
+		done() {},
+	});
+
+	moveToRow(comp, (r) => r.kind === "item" && r.key === "ext-b");
+	comp.handleInput("left");
+	const statusKeys = comp.controller
+		.getRows()
+		.filter((r) => r.kind === "item" && r.slot === "status")
+		.map((r) => r.key);
+	assert.deepEqual(statusKeys, ["ext-b", "ext-a"]);
+});
+
+test("TUI configurator cancel returns cancel action, reset clears edits, and raw patch preserves metadata", () => {
 	let finished: ConfiguratorResult | undefined;
 	const cfg = cloneDefaultConfig();
-	cfg.builtIn.cwd = false;
-	cfg.statusRoutes["ext-a"] = { slot: "stats", order: 10 };
+	cfg.builtIn.cwd = { enabled: false, slot: "stats", order: 5 };
+	cfg.items["ext-a"] = { slot: "stats", order: 10, enabled: true };
 
 	const comp = createFooterConfiguratorComponent({
 		initialConfig: cfg,
@@ -136,18 +218,29 @@ test("TUI configurator cancel returns cancel action and reset clears edits", () 
 		},
 	});
 
-	comp.handleInput("r");
-	assert.equal(comp.controller.getWorkingConfig().builtIn.cwd, true);
-	assert.deepEqual(comp.controller.getWorkingConfig().statusRoutes, {});
+	// Toggle defaultStatusSlot via Space: status -> hidden -> status
+	comp.handleInput("space");
+	assert.equal(comp.controller.getWorkingConfig().defaultStatusSlot, "hidden");
+	comp.handleInput("space");
+	assert.equal(comp.controller.getWorkingConfig().defaultStatusSlot, "status");
 
-	// Applying reset config to raw preserves unknown top-level fields and deletes removed routes
+	// Reset restores defaults
+	comp.handleInput("r");
+	assert.deepEqual(comp.controller.getWorkingConfig().builtIn, {});
+	assert.deepEqual(comp.controller.getWorkingConfig().items, {});
+
+	// Applying reset config to raw preserves unknown top-level fields and deletes removed items
 	const raw: Record<string, unknown> = {
 		customNote: "keep",
-		statusRoutes: { "ext-a": { slot: "stats", order: 10 } },
+		items: {
+			"ext-a": { slot: "stats", order: 10, color: "accent" },
+			"untouched-item": { slot: "top", color: "success" },
+		},
 	};
 	applyConfiguratorToRawConfig(raw, comp.controller.getWorkingConfig(), cfg);
 	assert.equal(raw.customNote, "keep");
-	assert.deepEqual(raw.statusRoutes, {});
+	assert.deepEqual(raw.builtIn, {});
+	assert.deepEqual(raw.items, { "untouched-item": { slot: "top", color: "success" } });
 
 	comp.handleInput("escape");
 	assert.equal(finished?.action, "cancel");

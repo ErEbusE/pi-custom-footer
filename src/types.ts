@@ -5,7 +5,9 @@
  * these types under plain Node.js without the Pi host runtime.
  */
 
-export type FooterSlot = "stats" | "right" | "top" | "status" | "hidden";
+export type VisibleFooterSlot = "top" | "stats" | "right" | "status";
+
+export type FooterSlot = VisibleFooterSlot | "hidden";
 
 export type FooterColor =
 	| "auto"
@@ -67,10 +69,25 @@ export type FooterItemRenderer = (
 	context: FooterRenderContext,
 ) => string | string[] | undefined | null;
 
+export type BuiltInTag =
+	| "cwd"
+	| "gitBranch"
+	| "sessionName"
+	| "input"
+	| "output"
+	| "cacheRead"
+	| "cacheWrite"
+	| "cacheHitRate"
+	| "cost"
+	| "context"
+	| "provider"
+	| "model"
+	| "thinking";
+
 export interface FooterItemRegistration {
 	/** Unique identifier for this footer entry (upserts if already registered). */
 	id: string;
-	/** Target footer slot. Defaults to "stats" (inline with native stats). */
+	/** Target footer slot. Defaults to replaced tag's slot (if `replaces` is set) or "stats". */
 	slot?: FooterSlot;
 	/** Optional native `ctx.ui.setStatus(key, text)` key to bind to. */
 	statusKey?: string;
@@ -115,6 +132,7 @@ export interface FooterItemUpdate {
 export interface ResolvedFooterItem {
 	id: string;
 	slot: FooterSlot;
+	slotExplicit: boolean;
 	statusKey?: string;
 	order: number;
 	seq: number;
@@ -129,7 +147,33 @@ export interface ResolvedFooterItem {
 	source?: string;
 }
 
+/**
+ * Shared per-item placement & visibility configuration for built-in tags and
+ * extension/status items.
+ */
+export interface SlotItemConfig {
+	enabled?: boolean;
+	slot?: VisibleFooterSlot;
+	order?: number;
+}
+
+/**
+ * Configuration override for a registered footer item (by `id`) or a native
+ * `ctx.ui.setStatus(key, text)` entry (by `statusKey`).
+ */
+export interface FooterItemConfig extends SlotItemConfig {
+	color?: FooterColor;
+	preserveAnsi?: boolean;
+	prefix?: string;
+	suffix?: string;
+	replaces?: BuiltInTag | BuiltInTag[];
+}
+
+/**
+ * Programmatic status route configuration passed to `api.routeStatus()`.
+ */
 export interface StatusRouteConfig {
+	enabled?: boolean;
 	slot?: FooterSlot;
 	order?: number;
 	color?: FooterColor;
@@ -139,30 +183,11 @@ export interface StatusRouteConfig {
 	replaces?: BuiltInTag | BuiltInTag[];
 }
 
-export interface BuiltInFooterFlags {
-	cwd: boolean;
-	gitBranch: boolean;
-	sessionName: boolean;
-	input: boolean;
-	output: boolean;
-	cacheRead: boolean;
-	cacheWrite: boolean;
-	cacheHitRate: boolean;
-	cost: boolean;
-	context: boolean;
-	model: boolean;
-	provider: boolean;
-	thinking: boolean;
-}
-
-export type BuiltInTag = keyof BuiltInFooterFlags;
-
 export interface CustomFooterConfig {
 	enabled: boolean;
 	defaultStatusSlot: FooterSlot;
-	statusRoutes: Record<string, StatusRouteConfig>;
-	builtIn: BuiltInFooterFlags;
-	builtInOrder: BuiltInTag[];
+	builtIn: Partial<Record<BuiltInTag, SlotItemConfig>>;
+	items: Record<string, FooterItemConfig>;
 }
 
 export interface CustomFooterApi {

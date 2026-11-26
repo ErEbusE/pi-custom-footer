@@ -1,9 +1,9 @@
 /**
  * pi-custom-footer — Extensible custom footer for Pi coding agent.
  *
- * Replicates Pi's native footer (and pi-token-speed's inline stats layout)
- * while providing a unified interface for other plugins to mount into the
- * native statusline (`stats`, `right`, `top`, `status`, or `hidden`).
+ * Replicates Pi's native footer while unifying built-in items, registered
+ * plugin items, and native `ctx.ui.setStatus` entries into a single
+ * slot + order pipeline (`top`, `stats`, `right`, `status`).
  */
 
 import { homedir } from "node:os";
@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
-	isReservedKey,
+	compactBuiltInConfig,
 	loadCustomFooterConfig,
 	patchUserFooterConfig,
 	type LoadedConfigResult,
@@ -26,10 +26,8 @@ import {
 } from "./layout.ts";
 import {
 	CUSTOM_FOOTER_EVENTS,
-	FOOTER_SLOTS,
 	FooterRegistry,
 	installGlobalFooterApi,
-	isValidSlot,
 	uninstallGlobalFooterApi,
 } from "./registry.ts";
 import {
@@ -73,19 +71,15 @@ function splitCommandArgs(args: string): string[] {
 }
 
 function formatHelpText(): string {
-	const slots = FOOTER_SLOTS.join("|");
 	return [
 		"Usage: /custom-footer [subcommand]",
 		"",
 		"Subcommands:",
-		"  toggle                           Toggle custom footer on/off for this session (default)",
-		"  ui (or config)                   Open interactive TUI editor with live footer preview",
-		"  status                           Show active slots, routes, warnings, and observed status keys",
-		`  route <key> <${slots}> [order]  Route a setStatus key in user config`,
-		"  unroute <key>                    Remove a saved user status route",
-		"  promote [on|off]                 Auto-inline unregistered setStatus keys into stats",
-		"  reload                           Reload custom-footer.json config",
-		"  help                             Show this help",
+		"  toggle          Toggle custom footer on/off for this session (default)",
+		"  ui (or config)  Open interactive TUI editor with live footer preview",
+		"  status          Show active slots, overrides, warnings, and observed status keys",
+		"  reload          Reload custom-footer.json config",
+		"  help            Show this help",
 	].join("\n");
 }
 
@@ -98,10 +92,21 @@ function formatStatusReport(
 	const { config } = loaded;
 	const items = registry.getItems();
 	const apiRoutes = Array.from(registry.getStatusRoutes().entries());
-	const routeEntries = Object.entries(config.statusRoutes);
+	const builtInEntries = Object.entries(compactBuiltInConfig(config.builtIn));
+	const itemEntries = Object.entries(config.items);
 	const lines: string[] = [
 		`Custom footer: ${enabled ? "enabled" : "disabled"}`,
 		`Default slot for unregistered setStatus keys: ${config.defaultStatusSlot}`,
+		`Built-in overrides (${builtInEntries.length}):`,
+		...(builtInEntries.length === 0
+			? ["  (all default)"]
+			: builtInEntries.map(([tag, cfg]) => {
+					const parts: string[] = [];
+					if (cfg.enabled !== undefined) parts.push(`enabled=${cfg.enabled}`);
+					if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
+					if (cfg.order !== undefined) parts.push(`order=${cfg.order}`);
+					return `  - ${tag}: ${parts.join(", ")}`;
+				})),
 		`Registered items (${items.length}):`,
 		...(items.length === 0
 			? ["  (none)"]
@@ -118,17 +123,29 @@ function formatStatusReport(
 			? ["  (none)"]
 			: apiRoutes.map(
 					([key, route]) =>
-						`  - ${key} -> slot=${route.slot ?? "stats"}` +
-						(route.order !== undefined ? `, order=${route.order}` : ""),
+						`  - ${key}: ` +
+						[
+							route.enabled !== undefined ? `enabled=${route.enabled}` : undefined,
+							route.slot !== undefined ? `slot=${route.slot}` : undefined,
+							route.order !== undefined ? `order=${route.order}` : undefined,
+						]
+							.filter(Boolean)
+							.join(", "),
 				)),
-		`Configured statusRoutes (${routeEntries.length}):`,
-		...(routeEntries.length === 0
+		`Configured item overrides (${itemEntries.length}):`,
+		...(itemEntries.length === 0
 			? ["  (none)"]
-			: routeEntries.map(
-					([key, route]) =>
-						`  - ${key} -> slot=${route.slot ?? "(default)"}` +
-						(route.order !== undefined ? `, order=${route.order}` : ""),
-				)),
+			: itemEntries.map(([key, cfg]) => {
+					const parts: string[] = [];
+					if (cfg.enabled !== undefined) parts.push(`enabled=${cfg.enabled}`);
+					if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
+					if (cfg.order !== undefined) parts.push(`order=${cfg.order}`);
+					if (cfg.replaces !== undefined) {
+						const rep = Array.isArray(cfg.replaces) ? cfg.replaces.join("+") : cfg.replaces;
+						parts.push(`replaces=${rep}`);
+					}
+					return `  - ${key}: ${parts.length > 0 ? parts.join(", ") : "(empty)"}`;
+				})),
 		`Active setStatus keys: ${
 			seenStatusKeys.size > 0 ? Array.from(seenStatusKeys).sort().join(", ") : "(none yet)"
 		}`,
@@ -293,8 +310,6 @@ export function createCustomFooterExtension(
 							cachedStats.sessionId !== sessionId ||
 							cachedStats.leafId !== leafId
 						) {
-							// Match Pi's built-in footer and pi-token-speed by summing
-							// usage across session entries so session cost stays accurate.
 							cachedStats = computeSessionStats(
 								sessionManager.getEntries() as Iterable<SessionEntryLike>,
 								sessionId,
@@ -428,167 +443,6 @@ export function createCustomFooterExtension(
 				return;
 			}
 
-			if (sub === "route") {
-				const statusKey = tokens[1];
-				const slotArg = tokens[2];
-				const orderArg = tokens[3];
-				if (!statusKey || !slotArg) {
-					ctx.ui.notify(
-						`Usage: /custom-footer route <key> <${FOOTER_SLOTS.join("|")}> [order]`,
-						"warning",
-					);
-					return;
-				}
-				if (isReservedKey(statusKey)) {
-					ctx.ui.notify(`Invalid status key '${statusKey}'`, "warning");
-					return;
-				}
-				if (!isValidSlot(slotArg)) {
-					ctx.ui.notify(
-						`Invalid slot '${slotArg}'. Use: ${FOOTER_SLOTS.join(", ")}`,
-						"warning",
-					);
-					return;
-				}
-				const parsedOrder = orderArg !== undefined ? Number(orderArg) : undefined;
-				if (orderArg !== undefined && !Number.isFinite(parsedOrder)) {
-					ctx.ui.notify(`Invalid order '${orderArg}'. Expected a number.`, "warning");
-					return;
-				}
-
-				const patched = patchUserFooterConfig(
-					(raw) => {
-						const routes = isRecord(raw.statusRoutes) ? { ...raw.statusRoutes } : {};
-						const prev = isRecord(routes[statusKey])
-							? { ...routes[statusKey] }
-							: typeof routes[statusKey] === "string"
-								? { slot: routes[statusKey] }
-								: {};
-						prev.slot = slotArg;
-						if (parsedOrder !== undefined) prev.order = parsedOrder;
-						routes[statusKey] = prev;
-						raw.statusRoutes = routes;
-					},
-					{ agentDir, configDirName, homeDir: deps?.homeDir },
-				);
-
-				if (!patched.ok) {
-					ctx.ui.notify(patched.error, "error");
-					return;
-				}
-
-				reloadConfig(ctx);
-				requestFooterRender?.();
-				const projectOverride = loaded.projectConfig?.statusRoutes[statusKey];
-				if (projectOverride && projectOverride.slot !== slotArg) {
-					ctx.ui.notify(
-						`Saved '${statusKey}' -> ${slotArg} to user config, but project config (${loaded.projectConfigPath}) overrides it with '${projectOverride.slot ?? config.defaultStatusSlot}'`,
-						"warning",
-					);
-				} else {
-					ctx.ui.notify(`Routed '${statusKey}' -> ${slotArg}`, "info");
-				}
-				return;
-			}
-
-			if (sub === "unroute") {
-				const statusKey = tokens[1];
-				if (!statusKey) {
-					ctx.ui.notify("Usage: /custom-footer unroute <key>", "warning");
-					return;
-				}
-				if (isReservedKey(statusKey)) {
-					ctx.ui.notify(`Invalid status key '${statusKey}'`, "warning");
-					return;
-				}
-
-				let removedFromUser = false;
-				const patched = patchUserFooterConfig(
-					(raw) => {
-						if (!isRecord(raw.statusRoutes) || !Object.hasOwn(raw.statusRoutes, statusKey)) {
-							return false;
-						}
-						delete raw.statusRoutes[statusKey];
-						removedFromUser = true;
-						return true;
-					},
-					{ agentDir, configDirName, homeDir: deps?.homeDir },
-				);
-
-				if (!patched.ok) {
-					ctx.ui.notify(patched.error, "error");
-					return;
-				}
-
-				reloadConfig(ctx);
-				requestFooterRender?.();
-
-				const stillInProject = Boolean(
-					loaded.projectConfig && Object.hasOwn(loaded.projectConfig.statusRoutes, statusKey),
-				);
-				if (!removedFromUser) {
-					ctx.ui.notify(
-						stillInProject
-							? `No user route for '${statusKey}' (still defined in project config: ${loaded.projectConfigPath})`
-							: `No saved user route found for '${statusKey}'`,
-						"warning",
-					);
-				} else if (stillInProject) {
-					ctx.ui.notify(
-						`Removed user route for '${statusKey}', but project config (${loaded.projectConfigPath}) still routes it`,
-						"warning",
-					);
-				} else {
-					ctx.ui.notify(`Removed route for '${statusKey}'`, "info");
-				}
-				return;
-			}
-
-			if (sub === "promote") {
-				const mode = tokens[1]?.toLowerCase();
-				if (mode !== undefined && mode !== "on" && mode !== "off" && mode !== "toggle") {
-					ctx.ui.notify("Usage: /custom-footer promote [on|off]", "warning");
-					return;
-				}
-
-				let nextSlot: "stats" | "status" = "stats";
-				const patched = patchUserFooterConfig(
-					(raw) => {
-						const current = raw.defaultStatusSlot === "stats" ? "stats" : "status";
-						nextSlot =
-							mode === "on"
-								? "stats"
-								: mode === "off"
-									? "status"
-									: current === "stats"
-										? "status"
-										: "stats";
-						raw.defaultStatusSlot = nextSlot;
-					},
-					{ agentDir, configDirName, homeDir: deps?.homeDir },
-				);
-
-				if (!patched.ok) {
-					ctx.ui.notify(patched.error, "error");
-					return;
-				}
-
-				reloadConfig(ctx);
-				requestFooterRender?.();
-				if (config.defaultStatusSlot !== nextSlot) {
-					ctx.ui.notify(
-						`Saved promote=${nextSlot === "stats" ? "on" : "off"} in user config, but project config (${loaded.projectConfigPath}) overrides defaultStatusSlot='${config.defaultStatusSlot}'`,
-						"warning",
-					);
-				} else {
-					ctx.ui.notify(
-						`Auto-inline unregistered statuses: ${config.defaultStatusSlot === "stats" ? "on" : "off"}`,
-						"info",
-					);
-				}
-				return;
-			}
-
 			if (sub === "ui" || sub === "config") {
 				if (ctx.mode !== "tui") {
 					ctx.ui.notify("/custom-footer ui requires TUI mode", "error");
@@ -598,7 +452,7 @@ export function createCustomFooterExtension(
 				const result = await ctx.ui.custom<ConfiguratorResult>((tui, theme, keybindings, done) =>
 					createFooterConfiguratorComponent({
 						initialConfig: snapshot,
-						projectConfig: loaded.projectConfig,
+						projectOverrides: loaded.projectOverrides,
 						seenStatusKeys,
 						registeredItems: registry.getItems(),
 						apiStatusRoutes: registry.getStatusRoutes(),

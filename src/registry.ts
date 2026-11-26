@@ -2,7 +2,7 @@
  * Cross-plugin footer registry and event-bus / globalThis bridge.
  *
  * Plugins can integrate in three ways without hard package coupling:
- * 1. Native `ctx.ui.setStatus(key, text)` routed via config or `routeStatus`.
+ * 1. Native `ctx.ui.setStatus(key, text)` configured via custom-footer.json or `routeStatus`.
  * 2. Pi's shared `pi.events` bus (`custom-footer:register`, `update`, `unregister`).
  * 3. Synchronous global registry via `Symbol.for("pi-custom-footer.api.v1")`.
  */
@@ -16,6 +16,7 @@ import type {
 	FooterSlot,
 	ResolvedFooterItem,
 	StatusRouteConfig,
+	VisibleFooterSlot,
 } from "./types.ts";
 
 export const CUSTOM_FOOTER_API_SYMBOL = Symbol.for("pi-custom-footer.api.v1");
@@ -30,7 +31,17 @@ export const CUSTOM_FOOTER_EVENTS = {
 	discover: "custom-footer:discover",
 } as const;
 
-export const FOOTER_SLOTS = ["stats", "right", "top", "status", "hidden"] as const;
+export const VISIBLE_FOOTER_SLOTS = [
+	"top",
+	"stats",
+	"right",
+	"status",
+] as const satisfies readonly VisibleFooterSlot[];
+
+export const FOOTER_SLOTS = [
+	...VISIBLE_FOOTER_SLOTS,
+	"hidden",
+] as const satisfies readonly FooterSlot[];
 
 export const BUILT_IN_TAGS = [
 	"cwd",
@@ -48,6 +59,23 @@ export const BUILT_IN_TAGS = [
 	"thinking",
 ] as const satisfies readonly BuiltInTag[];
 
+export const BUILT_IN_DEFAULTS: Record<BuiltInTag, { slot: VisibleFooterSlot; order: number }> = {
+	cwd: { slot: "top", order: 10 },
+	gitBranch: { slot: "top", order: 20 },
+	sessionName: { slot: "top", order: 30 },
+	input: { slot: "stats", order: 10 },
+	output: { slot: "stats", order: 20 },
+	cacheRead: { slot: "stats", order: 30 },
+	cacheWrite: { slot: "stats", order: 40 },
+	cacheHitRate: { slot: "stats", order: 50 },
+	cost: { slot: "stats", order: 60 },
+	context: { slot: "stats", order: 70 },
+	provider: { slot: "right", order: 10 },
+	model: { slot: "right", order: 20 },
+	thinking: { slot: "right", order: 30 },
+};
+
+const VALID_VISIBLE_SLOTS = new Set<VisibleFooterSlot>(VISIBLE_FOOTER_SLOTS);
 const VALID_SLOTS = new Set<FooterSlot>(FOOTER_SLOTS);
 const VALID_BUILT_IN_TAGS = new Set<BuiltInTag>(BUILT_IN_TAGS);
 
@@ -68,10 +96,16 @@ export function normalizeReplaces(value: unknown): BuiltInTag[] {
 	return result;
 }
 
-export function defaultSlotForBuiltInTag(tag: BuiltInTag): Exclude<FooterSlot, "status" | "hidden"> {
-	if (tag === "cwd" || tag === "gitBranch" || tag === "sessionName") return "top";
-	if (tag === "provider" || tag === "model" || tag === "thinking") return "right";
-	return "stats";
+export function defaultSlotForBuiltInTag(tag: BuiltInTag): VisibleFooterSlot {
+	return BUILT_IN_DEFAULTS[tag].slot;
+}
+
+export function defaultOrderForBuiltInTag(tag: BuiltInTag): number {
+	return BUILT_IN_DEFAULTS[tag].order;
+}
+
+export function isVisibleSlot(slot: unknown): slot is VisibleFooterSlot {
+	return typeof slot === "string" && VALID_VISIBLE_SLOTS.has(slot as VisibleFooterSlot);
 }
 
 export function isValidSlot(slot: unknown): slot is FooterSlot {
@@ -146,12 +180,14 @@ export class FooterRegistry implements CustomFooterApi {
 		const seq = existing ? existing.item.seq : this.nextSeq++;
 		const generation = this.nextGeneration++;
 		const replaces = Object.freeze(normalizeReplaces(registration.replaces));
+		const slotExplicit = isValidSlot(registration.slot);
 		const defaultSlot: FooterSlot =
 			replaces.length > 0 ? defaultSlotForBuiltInTag(replaces[0]) : "stats";
 
 		const resolved: ResolvedFooterItem = {
 			id,
-			slot: normalizeSlot(registration.slot, defaultSlot),
+			slot: slotExplicit ? registration.slot! : defaultSlot,
+			slotExplicit,
 			statusKey:
 				typeof registration.statusKey === "string" && registration.statusKey.trim().length > 0
 					? registration.statusKey.trim()
@@ -234,9 +270,19 @@ export class FooterRegistry implements CustomFooterApi {
 					: Object.freeze(normalizeReplaces(patch.replaces));
 		}
 
+		let slot = existing.slot;
+		let slotExplicit = existing.slotExplicit;
+		if (patch.slot !== undefined && isValidSlot(patch.slot)) {
+			slot = patch.slot;
+			slotExplicit = true;
+		} else if ("replaces" in patch && !slotExplicit) {
+			slot = replaces.length > 0 ? defaultSlotForBuiltInTag(replaces[0]) : "stats";
+		}
+
 		const updated: ResolvedFooterItem = {
 			...existing,
-			slot: patch.slot !== undefined ? normalizeSlot(patch.slot, existing.slot) : existing.slot,
+			slot,
+			slotExplicit,
 			statusKey,
 			order: patch.order !== undefined ? normalizeOrder(patch.order, existing.order) : existing.order,
 			text,
@@ -284,13 +330,13 @@ export class FooterRegistry implements CustomFooterApi {
 		const key = statusKey.trim();
 		const normalizedReplaces =
 			isRecord(route) && "replaces" in route ? normalizeReplaces(route.replaces) : [];
-		const defaultSlot: FooterSlot =
-			normalizedReplaces.length > 0 ? defaultSlotForBuiltInTag(normalizedReplaces[0]) : "stats";
+
 		const options: StatusRouteConfig =
 			typeof route === "string"
 				? { slot: normalizeSlot(route, "stats") }
 				: isRecord(route)
 					? {
+							...(typeof route.enabled === "boolean" ? { enabled: route.enabled } : {}),
 							...(isValidSlot(route.slot) ? { slot: route.slot } : {}),
 							...(typeof route.order === "number" && Number.isFinite(route.order)
 								? { order: route.order }
@@ -305,11 +351,7 @@ export class FooterRegistry implements CustomFooterApi {
 							...(typeof route.suffix === "string" ? { suffix: route.suffix } : {}),
 							...(normalizedReplaces.length > 0 ? { replaces: normalizedReplaces } : {}),
 						}
-					: { slot: defaultSlot };
-
-		if (options.slot === undefined) {
-			options.slot = defaultSlot;
-		}
+					: { slot: "stats" };
 
 		const generation = this.nextGeneration++;
 		this.statusRoutes.set(key, { route: options, generation });
