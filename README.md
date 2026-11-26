@@ -62,6 +62,9 @@
 任何已经调用 Pi 原生 `ctx.ui.setStatus(key, text)` 的扩展，无需修改任何代码即可通过斜杠命令内联到统计行：
 
 ```text
+# 打开交互式 TUI 配置面板（实时预览：开关内置项、调整顺序、切换插件插槽）
+/custom-footer ui
+
 # 查看当前所有已注册项、路由规则与活跃的 setStatus key
 /custom-footer status
 
@@ -74,6 +77,9 @@
 
 # 取消指定 key 的自定义路由
 /custom-footer unroute build-status
+
+# 查看全部子命令与用法
+/custom-footer help
 ```
 
 ---
