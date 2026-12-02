@@ -1,9 +1,6 @@
 # pi-custom-footer
 
-<p align="center">
-  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ErEbusE/pi-custom-footer?label=license&color=blue"></a>
-  <img alt="Node >= 22.19.0" src="https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen">
-</p>
+[![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-custom-footer?label=license&color=blue)](./LICENSE)
 
 面向 Pi Coding Agent 的可扩展自定义页脚（Custom Footer）扩展。
 
