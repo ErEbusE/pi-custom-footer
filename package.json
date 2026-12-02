@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Extensible Pi custom footer that replicates Pi's native layout and lets plugins mount into the inline statusline",
   "keywords": ["pi-package", "pi", "extension", "footer", "statusline"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ErEbusE/pi-custom-footer.git"
+  },
   "type": "module",
   "main": "./src/api.ts",
   "types": "./src/api.ts",
