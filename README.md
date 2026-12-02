@@ -1,5 +1,10 @@
 # pi-custom-footer
 
+<p align="center">
+  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ErEbusE/pi-custom-footer?label=license&color=blue"></a>
+  <img alt="Node >= 22.19.0" src="https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen">
+</p>
+
 面向 Pi Coding Agent 的可扩展自定义页脚（Custom Footer）扩展。
 
 `pi-custom-footer` 完整复刻并增强了 Pi 原生页脚布局（支持工作目录、Git 分支、会话名称、Token 与缓存统计、缓存命中率 `CH`、费用、上下文占用百分比及模型/思考等级展示），同时将**内置字段、插件注册项与原生 `ctx.ui.setStatus` 状态项**统一纳入同一套插槽（Slot）与 `order` 排序管线，让所有页脚元素都能自由跨插槽移动、混排与按需开关，而无需争抢 `ctx.ui.setFooter()`。
