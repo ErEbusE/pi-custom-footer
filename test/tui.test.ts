@@ -245,3 +245,57 @@ test("TUI configurator cancel returns cancel action, reset clears edits, and raw
 	comp.handleInput("escape");
 	assert.equal(finished?.action, "cancel");
 });
+
+test("TUI configurator decodes Kitty CSI-u and xterm modifyOtherKeys printable keys via decodePrintableKey", () => {
+	let finished: ConfiguratorResult | undefined;
+	const decodePrintableKey = (data: string): string | undefined => {
+		const map: Record<string, string> = {
+			"\x1b[106u": "j",
+			"\x1b[27;2;43~": "+", // xterm modifyOtherKeys Shift+= (+)
+			"\x1b[61:43;2u": "+", // Kitty CSI-u Shift+= (+)
+			"\x1b[45u": "-",
+			"\x1b[114u": "r",
+			"\x1b[113u": "q",
+		};
+		return map[data];
+	};
+
+	const comp = createFooterConfiguratorComponent({
+		initialConfig: cloneDefaultConfig(),
+		seenStatusKeys: new Set(),
+		registeredItems: [],
+		apiStatusRoutes: new Map(),
+		tui: { requestRender() {} },
+		theme: plainTheme,
+		keybindings: createKeybindings(),
+		helpers: simpleHelpers,
+		matchesKey: (data, key) => data === key,
+		decodePrintableKey,
+		onPreviewChange() {},
+		done(res) {
+			finished = res;
+		},
+	});
+
+	// Move down to `cwd` via Kitty CSI-u `j`, then move `cwd` from top -> stats via modifyOtherKeys `+`
+	comp.handleInput("\x1b[106u");
+	assert.equal(comp.controller.getRows()[comp.controller.selectedIndex].kind, "builtin");
+	comp.handleInput("\x1b[27;2;43~");
+	assert.equal(resolveBuiltInItem("cwd", comp.controller.getWorkingConfig()).slot, "stats");
+
+	// Move `cwd` again stats -> right via Kitty CSI-u shifted `+`, then back to stats via `-`
+	comp.handleInput("\x1b[61:43;2u");
+	assert.equal(resolveBuiltInItem("cwd", comp.controller.getWorkingConfig()).slot, "right");
+	comp.handleInput("\x1b[45u");
+	assert.equal(resolveBuiltInItem("cwd", comp.controller.getWorkingConfig()).slot, "stats");
+
+	// Ctrl+r sequence (not decoded as printable) must NOT reset config
+	comp.handleInput("\x1b[114;5u");
+	assert.equal(resolveBuiltInItem("cwd", comp.controller.getWorkingConfig()).slot, "stats");
+
+	// Kitty CSI-u `r` resets config and `q` cancels
+	comp.handleInput("\x1b[114u");
+	assert.deepEqual(comp.controller.getWorkingConfig().builtIn, {});
+	comp.handleInput("\x1b[113u");
+	assert.equal(finished?.action, "cancel");
+});

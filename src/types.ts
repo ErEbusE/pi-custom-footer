@@ -48,6 +48,7 @@ export interface SessionUsageTotals {
 export interface CachedSessionStats extends SessionUsageTotals {
 	sessionId: string;
 	leafId: string | null;
+	entryCount?: number;
 	latestCacheHitRate?: number;
 }
 
@@ -61,6 +62,7 @@ export interface FooterRenderContext {
 	thinkingLevel: string | undefined;
 	availableProviderCount: number;
 	contextUsage: FooterContextUsageLike | undefined;
+	usingSubscription?: boolean;
 	sessionStats: SessionUsageTotals & { latestCacheHitRate?: number };
 	extensionStatuses: ReadonlyMap<string, string>;
 }

@@ -253,6 +253,16 @@ export function compactBuiltInConfig(
 	return compacted;
 }
 
+function expandTildeDir(dirPath: string, homeDir?: string): string {
+	const trimmed = dirPath.trim();
+	const home = homeDir ?? homedir();
+	if (trimmed === "~") return home;
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+		return join(home, trimmed.slice(2));
+	}
+	return trimmed;
+}
+
 export function resolveUserConfigPath(options?: {
 	agentDir?: string;
 	configDirName?: string;
@@ -260,7 +270,7 @@ export function resolveUserConfigPath(options?: {
 }): string {
 	const envAgentDir = options?.agentDir ?? process.env.PI_CODING_AGENT_DIR;
 	if (envAgentDir && envAgentDir.trim().length > 0) {
-		return join(envAgentDir.trim(), CONFIG_FILE_NAME);
+		return join(expandTildeDir(envAgentDir, options?.homeDir), CONFIG_FILE_NAME);
 	}
 	const home = options?.homeDir ?? homedir();
 	const configDirName = options?.configDirName ?? ".pi";
@@ -486,6 +496,7 @@ export interface LoadedConfigResult {
 	userConfigExists: boolean;
 	projectConfigPath?: string;
 	projectConfigExists: boolean;
+	projectConfigIgnored?: boolean;
 	projectOverrides?: ProjectConfigOverrides;
 }
 
@@ -494,6 +505,7 @@ export function loadCustomFooterConfig(options?: {
 	agentDir?: string;
 	configDirName?: string;
 	homeDir?: string;
+	projectTrusted?: boolean;
 }): LoadedConfigResult {
 	const config = cloneDefaultConfig();
 	const warnings: string[] = [];
@@ -503,6 +515,8 @@ export function loadCustomFooterConfig(options?: {
 		? resolveProjectConfigPath(options.cwd, options.configDirName)
 		: undefined;
 	const projectConfigExists = Boolean(projectConfigPath && existsSync(projectConfigPath));
+	const projectTrusted = options?.projectTrusted !== false;
+	const projectConfigIgnored = projectConfigExists && !projectTrusted;
 
 	const userRaw = readJsonFile(userConfigPath, warnings);
 	if (userRaw !== undefined) {
@@ -510,7 +524,7 @@ export function loadCustomFooterConfig(options?: {
 	}
 
 	let projectOverrides: ProjectConfigOverrides | undefined;
-	if (projectConfigPath) {
+	if (projectConfigPath && projectTrusted) {
 		const projectRaw = readJsonFile(projectConfigPath, warnings);
 		if (projectRaw !== undefined) {
 			projectOverrides = { builtIn: {}, items: {} };
@@ -525,6 +539,7 @@ export function loadCustomFooterConfig(options?: {
 		userConfigExists,
 		projectConfigPath,
 		projectConfigExists,
+		...(projectConfigIgnored ? { projectConfigIgnored: true } : {}),
 		projectOverrides,
 	};
 }

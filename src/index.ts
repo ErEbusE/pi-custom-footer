@@ -9,10 +9,11 @@
 import { homedir } from "node:os";
 import {
 	CONFIG_DIR_NAME,
+	getAgentDir,
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import * as piTui from "@earendil-works/pi-tui";
 import {
 	compactBuiltInConfig,
 	loadCustomFooterConfig,
@@ -46,11 +47,50 @@ import type {
 
 const COMMAND = "custom-footer";
 
+const { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } = piTui;
+
+// Pi 1.8.0 exports decodePrintableKey() for both Kitty CSI-u and xterm modifyOtherKeys;
+// fall back to decodeKittyPrintable() if running on an older @earendil-works/pi-tui.
+const decodePrintableKey = (data: string): string | undefined => {
+	const mod = piTui as unknown as {
+		decodePrintableKey?: (input: string) => string | undefined;
+		decodeKittyPrintable?: (input: string) => string | undefined;
+	};
+	if (typeof mod.decodePrintableKey === "function") return mod.decodePrintableKey(data);
+	if (typeof mod.decodeKittyPrintable === "function") return mod.decodeKittyPrintable(data);
+	return undefined;
+};
+
 const DEFAULT_TUI_HELPERS: TuiTextHelpers = {
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 };
+
+function isUsingSubscription(
+	ctx: ExtensionContext,
+	model: ExtensionContext["model"],
+): boolean {
+	if (!model) return false;
+	// Matches Pi's native FooterComponent: Kimi Coding is subscription-backed despite API-key auth.
+	if (model.provider === "kimi-coding") return true;
+	const registry = ctx.modelRegistry;
+	if (!registry) return false;
+	try {
+		if (typeof registry.isUsingOAuth !== "function" || !registry.isUsingOAuth(model)) {
+			return false;
+		}
+		const provider =
+			typeof registry.getProvider === "function"
+				? (registry.getProvider(model.provider) as
+						| { auth?: { oauth?: { isSubscription?: boolean } } }
+						| undefined)
+				: undefined;
+		return provider?.auth?.oauth?.isSubscription === true;
+	} catch {
+		return false;
+	}
+}
 
 export interface CustomFooterExtensionDeps {
 	agentDir?: string;
@@ -152,7 +192,11 @@ function formatStatusReport(
 		`User config: ${loaded.userConfigPath}${loaded.userConfigExists ? "" : " (not created)"}`,
 	];
 	if (loaded.projectConfigPath && loaded.projectConfigExists) {
-		lines.push(`Project config: ${loaded.projectConfigPath}`);
+		lines.push(
+			loaded.projectConfigIgnored
+				? `Project config: ${loaded.projectConfigPath} (ignored: project not trusted)`
+				: `Project config: ${loaded.projectConfigPath}`,
+		);
 	}
 	if (loaded.warnings.length > 0) {
 		lines.push("Config warnings:");
@@ -168,15 +212,21 @@ export function createCustomFooterExtension(
 	deps?: CustomFooterExtensionDeps,
 ): void {
 	const configDirName = deps?.configDirName ?? CONFIG_DIR_NAME;
-	const agentDir = deps?.agentDir;
 	const helpers = deps?.helpers ?? DEFAULT_TUI_HELPERS;
 	const resolveHomeDir = () => deps?.homeDir ?? homedir();
+	// Resolve lazily per call rather than caching at load time so Pi's `--agent-dir`
+	// / PI_CODING_AGENT_DIR (applied after module load) is always respected.
+	const resolveAgentDir = (): string | undefined => {
+		if (deps?.agentDir !== undefined) return deps.agentDir;
+		if (deps?.homeDir !== undefined) return undefined;
+		return typeof getAgentDir === "function" ? getAgentDir() : undefined;
+	};
 
 	const registry = new FooterRegistry();
 	const publicApi = registry.getPublicApi();
 
 	let loaded = loadCustomFooterConfig({
-		agentDir,
+		agentDir: resolveAgentDir(),
 		configDirName,
 		homeDir: deps?.homeDir,
 	});
@@ -209,7 +259,12 @@ export function createCustomFooterExtension(
 	};
 
 	const emitReady = () => {
-		pi.events.emit(CUSTOM_FOOTER_EVENTS.ready, publicApi);
+		if (!busAttached) return;
+		try {
+			pi.events.emit(CUSTOM_FOOTER_EVENTS.ready, publicApi);
+		} catch {
+			// Ignore if runtime was deactivated before a queued microtask ran.
+		}
 	};
 
 	const ensureRuntimeActive = () => {
@@ -257,11 +312,14 @@ export function createCustomFooterExtension(
 	ensureRuntimeActive();
 
 	const reloadConfig = (ctx?: ExtensionContext) => {
+		const projectTrusted =
+			typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
 		loaded = loadCustomFooterConfig({
 			cwd: ctx?.cwd,
-			agentDir,
+			agentDir: resolveAgentDir(),
 			configDirName,
 			homeDir: deps?.homeDir,
+			projectTrusted,
 		});
 		config = loaded.config;
 		if (sessionOverrideEnabled === undefined) {
@@ -303,17 +361,24 @@ export function createCustomFooterExtension(
 						const sessionManager = ctx.sessionManager;
 						const sessionId = sessionManager.getSessionId();
 						const leafId = sessionManager.getLeafId();
+						const entryCount =
+							typeof (sessionManager as { getEntryCount?: () => number }).getEntryCount ===
+							"function"
+								? (sessionManager as { getEntryCount: () => number }).getEntryCount()
+								: undefined;
 
 						if (
 							!cachedStats ||
 							cachedStatsVersion !== statsVersion ||
 							cachedStats.sessionId !== sessionId ||
-							cachedStats.leafId !== leafId
+							cachedStats.leafId !== leafId ||
+							cachedStats.entryCount !== entryCount
 						) {
 							cachedStats = computeSessionStats(
 								sessionManager.getEntries() as Iterable<SessionEntryLike>,
 								sessionId,
 								leafId,
+								entryCount,
 							);
 							cachedStatsVersion = statsVersion;
 						}
@@ -324,11 +389,14 @@ export function createCustomFooterExtension(
 							seenStatusKeys.add(key);
 						}
 
+						const effectiveCwd =
+							typeof sessionManager.getCwd === "function" ? sessionManager.getCwd() : ctx.cwd;
+
 						return renderFooterLines({
 							width,
 							theme,
 							helpers,
-							cwd: ctx.cwd,
+							cwd: effectiveCwd,
 							homeDir: resolveHomeDir(),
 							gitBranch: footerData.getGitBranch(),
 							sessionName: sessionManager.getSessionName(),
@@ -337,6 +405,7 @@ export function createCustomFooterExtension(
 							availableProviderCount: footerData.getAvailableProviderCount(),
 							contextUsage: ctx.getContextUsage(),
 							autoCompactEnabled: pi.getSettings().compaction?.enabled !== false,
+							usingSubscription: isUsingSubscription(ctx, activeModel),
 							sessionStats: cachedStats,
 							extensionStatuses,
 							registeredItems: registry.getItems(),
@@ -449,24 +518,32 @@ export function createCustomFooterExtension(
 					return;
 				}
 				const snapshot = cloneFooterConfig(config);
-				const result = await ctx.ui.custom<ConfiguratorResult>((tui, theme, keybindings, done) =>
-					createFooterConfiguratorComponent({
-						initialConfig: snapshot,
-						projectOverrides: loaded.projectOverrides,
-						seenStatusKeys,
-						registeredItems: registry.getItems(),
-						apiStatusRoutes: registry.getStatusRoutes(),
-						tui,
-						theme,
-						keybindings,
-						helpers,
-						matchesKey,
-						onPreviewChange: (previewConfig) => {
-							config = previewConfig;
-							requestFooterRender?.();
+				const result = await ctx.ui.custom<ConfiguratorResult>(
+					(tui, theme, keybindings, done) =>
+						createFooterConfiguratorComponent({
+							initialConfig: snapshot,
+							projectOverrides: loaded.projectOverrides,
+							seenStatusKeys,
+							registeredItems: registry.getItems(),
+							apiStatusRoutes: registry.getStatusRoutes(),
+							tui,
+							theme,
+							keybindings,
+							helpers,
+							matchesKey,
+							decodePrintableKey,
+							onPreviewChange: (previewConfig) => {
+								config = previewConfig;
+								requestFooterRender?.();
+							},
+							done,
+						}),
+					{
+						blocked: {
+							kind: "question",
+							message: "Custom Footer Configurator",
 						},
-						done,
-					}),
+					},
 				);
 
 				if (!result || result.action === "cancel") {
@@ -478,7 +555,7 @@ export function createCustomFooterExtension(
 
 				const patched = patchUserFooterConfig(
 					(raw) => applyConfiguratorToRawConfig(raw, result.config, snapshot),
-					{ agentDir, configDirName, homeDir: deps?.homeDir },
+					{ agentDir: resolveAgentDir(), configDirName, homeDir: deps?.homeDir },
 				);
 
 				if (!patched.ok) {
@@ -491,7 +568,7 @@ export function createCustomFooterExtension(
 				reloadConfig(ctx);
 				requestFooterRender?.();
 				ctx.ui.notify(
-					loaded.projectConfigExists
+					loaded.projectConfigExists && !loaded.projectConfigIgnored
 						? `Saved footer config to user file (note: project config ${loaded.projectConfigPath} may override matching keys)`
 						: "Saved footer configuration",
 					"info",

@@ -9,6 +9,7 @@ import {
 	loadCustomFooterConfig,
 	patchUserFooterConfig,
 	resolveBuiltInItem,
+	resolveUserConfigPath,
 	saveUserFooterConfig,
 } from "../src/config.ts";
 
@@ -169,6 +170,41 @@ test("loadCustomFooterConfig validates visible slots and items.replaces tags", (
 		assert.equal(loaded.warnings.length, 4);
 		assert.ok(loaded.warnings.some((w) => w.includes("replaces")));
 		assert.ok(loaded.warnings.some((w) => w.includes("builtIn.cost.slot")));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resolveUserConfigPath expands tilde agentDir and loadCustomFooterConfig honors projectTrusted", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-trust-"));
+	try {
+		assert.equal(
+			resolveUserConfigPath({ agentDir: "~/custom-agent", homeDir: root }),
+			join(root, "custom-agent", "custom-footer.json"),
+		);
+		assert.equal(
+			resolveUserConfigPath({ agentDir: "~", homeDir: root }),
+			join(root, "custom-footer.json"),
+		);
+
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(projectDir, ".pi"), { recursive: true });
+		writeFileSync(
+			join(projectDir, ".pi", "custom-footer.json"),
+			JSON.stringify({ builtIn: { cost: { enabled: false } } }),
+		);
+
+		const untrusted = loadCustomFooterConfig({
+			agentDir,
+			cwd: projectDir,
+			projectTrusted: false,
+		});
+		assert.equal(untrusted.projectConfigExists, true);
+		assert.equal(untrusted.projectConfigIgnored, true);
+		assert.equal(untrusted.projectOverrides, undefined);
+		assert.equal(resolveBuiltInItem("cost", untrusted.config).enabled, true);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

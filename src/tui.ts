@@ -74,6 +74,7 @@ export interface FooterConfiguratorDeps {
 	keybindings: { matches(data: string, action: string): boolean };
 	helpers: Pick<TuiTextHelpers, "truncateToWidth" | "visibleWidth">;
 	matchesKey(data: string, key: string): boolean;
+	decodePrintableKey?(data: string): string | undefined;
 	onPreviewChange(config: CustomFooterConfig): void;
 	done(result: ConfiguratorResult): void;
 }
@@ -625,9 +626,18 @@ export function createFooterConfiguratorComponent(deps: FooterConfiguratorDeps) 
 		},
 		invalidate(): void {},
 		handleInput(data: string): void {
-			if (deps.keybindings.matches(data, "tui.select.up") || data === "k") {
+			// Decode Kitty CSI-u and xterm modifyOtherKeys sequences (Pi 1.8.0+) so
+			// shifted/printable shortcuts such as `+`, `=`, `-`, `r`, `q`, `h/j/k/l`
+			// work across modern terminal protocols as well as legacy input.
+			const printable =
+				deps.decodePrintableKey?.(data) ??
+				(data.length === 1 && data.charCodeAt(0) >= 32 && data.charCodeAt(0) !== 127
+					? data
+					: undefined);
+
+			if (deps.keybindings.matches(data, "tui.select.up") || printable === "k") {
 				controller.moveSelection(-1);
-			} else if (deps.keybindings.matches(data, "tui.select.down") || data === "j") {
+			} else if (deps.keybindings.matches(data, "tui.select.down") || printable === "j") {
 				controller.moveSelection(1);
 			} else if (deps.keybindings.matches(data, "tui.select.pageUp")) {
 				controller.moveSelection(-MAX_VISIBLE_ROWS);
@@ -635,25 +645,25 @@ export function createFooterConfiguratorComponent(deps: FooterConfiguratorDeps) 
 				controller.moveSelection(MAX_VISIBLE_ROWS);
 			} else if (deps.keybindings.matches(data, "tui.select.confirm")) {
 				controller.save();
-			} else if (deps.keybindings.matches(data, "tui.select.cancel") || data === "q") {
+			} else if (deps.keybindings.matches(data, "tui.select.cancel") || printable === "q") {
 				controller.cancel();
-			} else if (deps.matchesKey(data, "space") || data === " ") {
+			} else if (deps.matchesKey(data, "space") || printable === " ") {
 				controller.toggleCurrent();
-			} else if (deps.matchesKey(data, "left") || data === "h") {
+			} else if (deps.matchesKey(data, "left") || printable === "h") {
 				if (controller.isDefaultSlotSelected()) controller.cycleSlot(-1);
 				else controller.reorderCurrent(-1);
-			} else if (deps.matchesKey(data, "right") || data === "l") {
+			} else if (deps.matchesKey(data, "right") || printable === "l") {
 				if (controller.isDefaultSlotSelected()) controller.cycleSlot(1);
 				else controller.reorderCurrent(1);
 			} else if (deps.matchesKey(data, "shift+up")) {
 				controller.reorderCurrent(-1);
 			} else if (deps.matchesKey(data, "shift+down")) {
 				controller.reorderCurrent(1);
-			} else if (data === "-" || data === "[") {
+			} else if (printable === "-" || printable === "[") {
 				controller.cycleSlot(-1);
-			} else if (data === "+" || data === "=" || data === "]") {
+			} else if (printable === "+" || printable === "=" || printable === "]") {
 				controller.cycleSlot(1);
-			} else if (data === "r") {
+			} else if (printable === "r") {
 				controller.resetDefaults();
 			}
 		},

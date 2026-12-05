@@ -23,7 +23,16 @@ registerHooks({
 			return {
 				shortCircuit: true,
 				format: "module",
-				source: `export const CONFIG_DIR_NAME = ".pi";`,
+				source: `
+					import { homedir } from "node:os";
+					import { join } from "node:path";
+					export const CONFIG_DIR_NAME = ".pi";
+					export function getAgentDir() {
+						const env = process.env.PI_CODING_AGENT_DIR;
+						if (env) return env;
+						return join(homedir(), CONFIG_DIR_NAME, "agent");
+					}
+				`,
 			};
 		}
 		if (url === "mock:@earendil-works/pi-tui") {
@@ -33,6 +42,26 @@ registerHooks({
 				source: `
 					const ANSI = /\\x1b\\[[0-9;]*m/g;
 					export function matchesKey(data, key) { return data === key; }
+					export function decodePrintableKey(data) {
+						const mok = /^\\x1b\\[27;(\\d+);(\\d+)~$/.exec(data);
+						if (mok) {
+							const mod = Number(mok[1]) - 1;
+							const cp = Number(mok[2]);
+							if ((mod & ~1) !== 0 || cp < 32 || cp === 127) return undefined;
+							return String.fromCodePoint(cp);
+						}
+						const csi = /^\\x1b\\[(\\d+)(?::(\\d+))?(?:;(\\d+))?u$/.exec(data);
+						if (csi) {
+							const cp = Number(csi[1]);
+							const shifted = csi[2] ? Number(csi[2]) : undefined;
+							const mod = csi[3] ? Number(csi[3]) - 1 : 0;
+							if ((mod & ~1) !== 0) return undefined;
+							const eff = (mod & 1) && shifted !== undefined ? shifted : cp;
+							if (eff < 32 || eff === 127) return undefined;
+							return String.fromCodePoint(eff);
+						}
+						return undefined;
+					}
 					export function visibleWidth(t) { return t.replace(ANSI, "").length; }
 					export function truncateToWidth(t, w, ell = "") {
 						if (w <= 0) return "";
@@ -57,18 +86,35 @@ registerHooks({
 
 const { createCustomFooterExtension } = await import("../src/index.ts");
 
-function createMockHarness(options: { cwd: string; mode?: string; customInputScript?: string[] }) {
+function createMockHarness(options: {
+	cwd: string;
+	sessionCwd?: string;
+	mode?: string;
+	customInputScript?: string[];
+	projectTrusted?: boolean;
+	usingOAuth?: boolean;
+	isSubscription?: boolean;
+}) {
 	const handlers = new Map<string, Array<(event: any, ctx: any) => void>>();
 	const bus = new Map<string, Set<(data: unknown) => void>>();
 	const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
 
 	const setFooterCalls: Array<unknown> = [];
+	const customOptionsCalls: Array<unknown> = [];
 	const notifications: Array<{ text: string; level: string }> = [];
 	let currentFactory: ((tui: any, theme: any, footerData: any) => any) | undefined;
 	let renderRequests = 0;
 
 	const statuses = new Map<string, string>();
 	const branchListeners = new Set<() => void>();
+	const entries: Array<any> = [
+		{
+			type: "message",
+			id: "leaf-1",
+			message: { role: "assistant", usage: { input: 500, output: 100, cost: { total: 0.01 } } },
+		},
+	];
+	let leafId = "leaf-1";
 
 	const footerData = {
 		getGitBranch: () => "main",
@@ -99,17 +145,19 @@ function createMockHarness(options: { cwd: string; mode?: string; customInputScr
 		cwd: options.cwd,
 		model: { id: "gpt-5", provider: "openai", reasoning: true, contextWindow: 100000 },
 		thinkingLevel: "high",
+		isProjectTrusted: () => options.projectTrusted ?? true,
+		modelRegistry: {
+			isUsingOAuth: () => options.usingOAuth ?? false,
+			getProvider: () => ({ auth: { oauth: { isSubscription: options.isSubscription ?? false } } }),
+		},
 		getContextUsage: () => ({ tokens: 10000, contextWindow: 100000, percent: 10 }),
 		sessionManager: {
+			getCwd: () => options.sessionCwd ?? options.cwd,
 			getSessionId: () => "sess-1",
-			getLeafId: () => "leaf-1",
+			getLeafId: () => leafId,
+			getEntryCount: () => entries.length,
 			getSessionName: () => "demo",
-			getEntries: () => [
-				{
-					type: "message",
-					message: { role: "assistant", usage: { input: 500, output: 100, cost: { total: 0.01 } } },
-				},
-			],
+			getEntries: () => entries,
 		},
 		ui: {
 			setFooter(factory: any) {
@@ -119,7 +167,8 @@ function createMockHarness(options: { cwd: string; mode?: string; customInputScr
 			notify(text: string, level = "info") {
 				notifications.push({ text, level });
 			},
-			async custom(factory: any) {
+			async custom(factory: any, customOpts?: any) {
+				customOptionsCalls.push(customOpts);
 				let resolved: any;
 				const comp = factory(tui, theme, keybindings, (val: any) => {
 					resolved = val;
@@ -141,6 +190,11 @@ function createMockHarness(options: { cwd: string; mode?: string; customInputScr
 		registerCommand(name: string, spec: { handler: (args: string, ctx: any) => Promise<void> }) {
 			commands.set(name, spec);
 		},
+		appendUsage(record: { kind: string; provider: string; model: string; usage: any; note?: string }) {
+			const id = `usage-${entries.length + 1}`;
+			entries.push({ type: "usage", id, parentId: leafId, ...record });
+			leafId = id;
+		},
 		getSettings: () => ({ compaction: { enabled: true } }),
 		events: {
 			on(event: string, cb: (data: unknown) => void) {
@@ -158,9 +212,11 @@ function createMockHarness(options: { cwd: string; mode?: string; customInputScr
 	return {
 		pi: pi as any,
 		ctx: ctx as any,
+		entries,
 		statuses,
 		notifications,
 		setFooterCalls,
+		customOptionsCalls,
 		getRenderRequests: () => renderRequests,
 		emitLifecycle(event: string, payload: any = {}) {
 			for (const cb of handlers.get(event) ?? []) cb(payload, ctx);
@@ -353,6 +409,63 @@ test("/custom-footer ui applies live preview, moves built-ins across slots, reve
 		assert.equal(brokenHarness.notifications.at(-1)?.level, "error");
 		assert.equal(readFileSync(join(agentDir, "custom-footer.json"), "utf8"), brokenRaw);
 		brokenHarness.emitLifecycle("session_shutdown");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("Pi 1.8.0 integration: appendUsage cache invalidation, modifyOtherKeys UI input, blocked status, subscription cost, and project trust", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-cf-180-"));
+	try {
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(projectDir, ".pi"), { recursive: true });
+		writeFileSync(
+			join(projectDir, ".pi", "custom-footer.json"),
+			JSON.stringify({ builtIn: { cost: { enabled: false } } }),
+		);
+
+		// Untrusted project ignores project config and reports subscription cost + appendUsage totals
+		const h = createMockHarness({
+			cwd: projectDir,
+			projectTrusted: false,
+			usingOAuth: true,
+			isSubscription: true,
+			customInputScript: ["down", "\x1b[27;2;43~", "enter"], // xterm modifyOtherKeys Shift+= (+)
+		});
+		createCustomFooterExtension(h.pi, { agentDir, homeDir: root });
+		h.emitLifecycle("session_start");
+
+		const comp = h.mountFooter();
+		const beforeLines = comp.render(120);
+		assert.ok(beforeLines[1].includes("↑500 ↓100 $0.010 (sub)"));
+
+		// Simulate Pi 1.8.0 pi.appendUsage() from a subagent extension
+		h.pi.appendUsage({
+			kind: "subagent",
+			provider: "openai",
+			model: "gpt-5",
+			usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: { total: 0.025 } },
+			note: "explorer",
+		});
+		const afterLines = comp.render(120);
+		assert.ok(afterLines[1].includes("↑1.5k ↓300 $0.035 (sub)"));
+
+		// /custom-footer status notes ignored untrusted project config
+		await h.runCommand("custom-footer", "status");
+		assert.ok((h.notifications.at(-1)?.text ?? "").includes("ignored: project not trusted"));
+
+		// /custom-footer ui reports OSC 7501 blocked status and handles modifyOtherKeys `+`
+		await h.runCommand("custom-footer", "ui");
+		assert.deepEqual(h.customOptionsCalls.at(-1), {
+			blocked: { kind: "question", message: "Custom Footer Configurator" },
+		});
+		const saved = JSON.parse(readFileSync(join(agentDir, "custom-footer.json"), "utf8"));
+		assert.equal(saved.builtIn.cwd.slot, "stats");
+
+		comp.dispose();
+		h.emitLifecycle("session_shutdown");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -213,6 +213,10 @@ export interface SessionUsageLike {
 
 export interface SessionEntryLike {
 	type: string;
+	kind?: string;
+	provider?: string;
+	model?: string;
+	note?: string;
 	usage?: SessionUsageLike;
 	message?: {
 		role?: string;
@@ -237,10 +241,12 @@ export function computeSessionStats(
 	entries: Iterable<SessionEntryLike>,
 	sessionId: string,
 	leafId: string | null,
+	entryCount?: number,
 ): CachedSessionStats {
 	const stats: CachedSessionStats = {
 		sessionId,
 		leafId,
+		...(entryCount !== undefined ? { entryCount } : {}),
 		input: 0,
 		output: 0,
 		cacheRead: 0,
@@ -334,6 +340,7 @@ export interface RenderFooterInput {
 	availableProviderCount: number;
 	contextUsage: FooterContextUsageLike | undefined;
 	autoCompactEnabled: boolean;
+	usingSubscription?: boolean;
 	sessionStats: SessionUsageTotals & { latestCacheHitRate?: number };
 	extensionStatuses: ReadonlyMap<string, string>;
 	registeredItems: readonly ResolvedFooterItem[];
@@ -355,6 +362,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		availableProviderCount,
 		contextUsage,
 		autoCompactEnabled,
+		usingSubscription,
 		sessionStats,
 		extensionStatuses,
 		registeredItems,
@@ -388,6 +396,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		thinkingLevel,
 		availableProviderCount,
 		contextUsage,
+		...(usingSubscription !== undefined ? { usingSubscription } : {}),
 		sessionStats: safeStatsSnapshot,
 		extensionStatuses,
 	};
@@ -598,8 +607,14 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 					? applyColor(`CH${safeStatsSnapshot.latestCacheHitRate.toFixed(1)}%`, "dim", false, "dim", theme)
 					: undefined;
 			case "cost":
-				return safeStatsSnapshot.cost
-					? applyColor(`$${safeStatsSnapshot.cost.toFixed(3)}`, "dim", false, "dim", theme)
+				return safeStatsSnapshot.cost || usingSubscription
+					? applyColor(
+							`$${safeStatsSnapshot.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`,
+							"dim",
+							false,
+							"dim",
+							theme,
+						)
 					: undefined;
 			case "context": {
 				const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;

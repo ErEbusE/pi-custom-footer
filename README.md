@@ -4,7 +4,7 @@
 
 面向 Pi Coding Agent 的可扩展自定义页脚（Custom Footer）扩展。
 
-`pi-custom-footer` 完整复刻并增强了 Pi 原生页脚布局（支持工作目录、Git 分支、会话名称、Token 与缓存统计、缓存命中率 `CH`、费用、上下文占用百分比及模型/思考等级展示），同时将**内置字段、插件注册项与原生 `ctx.ui.setStatus` 状态项**统一纳入同一套插槽（Slot）与 `order` 排序管线，让所有页脚元素都能自由跨插槽移动、混排与按需开关，而无需争抢 `ctx.ui.setFooter()`。
+`pi-custom-footer` 完整复刻并增强了 Pi 原生页脚布局（支持工作目录、Git 分支、会话名称、Token 与缓存统计、扩展 `pi.appendUsage()` 用量计入、缓存命中率 `CH`、费用及 `(sub)` 订阅标识、上下文占用百分比及模型/思考等级展示），同时将**内置字段、插件注册项与原生 `ctx.ui.setStatus` 状态项**统一纳入同一套插槽（Slot）与 `order` 排序管线，让所有页脚元素都能自由跨插槽移动、混排与按需开关，而无需争抢 `ctx.ui.setFooter()`。
 
 ---
 
@@ -250,8 +250,8 @@ pi.events.emit("custom-footer:register", {
 
 `pi-custom-footer` 支持**用户全局配置**与**项目级配置**。项目级配置会按字段浅合并并覆盖全局配置：
 
-1. **用户全局配置**：`~/.pi/agent/custom-footer.json`（若设置了环境变量 `$PI_CODING_AGENT_DIR`，则为 `$PI_CODING_AGENT_DIR/custom-footer.json`）
-2. **项目级配置**：`<cwd>/.pi/custom-footer.json`
+1. **用户全局配置**：`~/.pi/agent/custom-footer.json`（优先遵循 Pi 的 `--agent-dir` 与 `$PI_CODING_AGENT_DIR`，并支持 `~` 路径展开）
+2. **项目级配置**：`<cwd>/.pi/custom-footer.json`（仅在受信任项目 `ctx.isProjectTrusted()` 下加载）
 
 ### 配置示例
 

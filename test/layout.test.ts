@@ -513,3 +513,75 @@ test("disabling a registered status-bound item via config.items does not leak st
 	});
 	assert.ok(!lines.join("\n").includes("⚡40tok/s"));
 });
+
+test("computeSessionStats counts Pi 1.8.0 pi.appendUsage entries of any kind and preserves latestCacheHitRate", () => {
+	const entries = [
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				usage: { input: 100, output: 40, cacheRead: 300, cacheWrite: 0, cost: { total: 0.005 } },
+			},
+		},
+		{
+			type: "usage",
+			kind: "subagent",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			note: "explorer",
+			usage: { input: 250, output: 60, cacheRead: 50, cacheWrite: 100, cost: { total: 0.012 } },
+		},
+		{
+			type: "usage",
+			kind: "cache_warm",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: { input: 0, output: 0, cacheRead: 500, cacheWrite: 0, cost: { total: 0.003 } },
+		},
+	];
+
+	const stats = computeSessionStats(entries, "sess-usage", "leaf-usage", entries.length);
+	assert.equal(stats.entryCount, 3);
+	assert.equal(stats.input, 350);
+	assert.equal(stats.output, 100);
+	assert.equal(stats.cacheRead, 850);
+	assert.equal(stats.cacheWrite, 100);
+	assert.ok(Math.abs(stats.cost - 0.02) < 1e-9);
+	// Usage entries do not overwrite the latest assistant message cache hit rate (300 / 400 = 75%).
+	assert.equal(stats.latestCacheHitRate, 75);
+});
+
+test("renderFooterLines formats subscription cost with (sub) suffix and exposes usingSubscription in context", () => {
+	const registry = new FooterRegistry();
+	let observedSub: boolean | undefined;
+	registry.register({
+		id: "sub-check",
+		slot: "stats",
+		order: 80,
+		render: (ctx) => {
+			observedSub = ctx.usingSubscription;
+			return undefined;
+		},
+	});
+
+	const linesZeroCost = renderFooterLines({
+		width: 100,
+		theme: plainTheme,
+		helpers: wideAwareHelpers,
+		cwd: "/tmp",
+		gitBranch: null,
+		sessionName: undefined,
+		model: { id: "claude-sonnet", provider: "anthropic" },
+		thinkingLevel: "off",
+		availableProviderCount: 1,
+		contextUsage: undefined,
+		autoCompactEnabled: false,
+		usingSubscription: true,
+		sessionStats: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+		extensionStatuses: new Map(),
+		registeredItems: registry.getItems(),
+		config: cloneDefaultConfig(),
+	});
+	assert.equal(observedSub, true);
+	assert.ok(linesZeroCost[1].includes("$0.000 (sub)"));
+});
