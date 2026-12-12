@@ -236,7 +236,9 @@ export function createCustomFooterExtension(
 	let installedFooter = false;
 
 	let activeModel: ExtensionContext["model"];
+	let lastObservedCtxModel: ExtensionContext["model"];
 	let activeThinkingLevel: ExtensionContext["thinkingLevel"];
+	let lastObservedCtxThinkingLevel: ExtensionContext["thinkingLevel"];
 	let requestFooterRender: (() => void) | undefined;
 	let statsVersion = 0;
 	let busAttached = false;
@@ -336,7 +338,9 @@ export function createCustomFooterExtension(
 	const installFooter = (ctx: ExtensionContext) => {
 		if (ctx.mode !== "tui") return;
 		activeModel = ctx.model;
+		lastObservedCtxModel = ctx.model;
 		activeThinkingLevel = ctx.thinkingLevel;
+		lastObservedCtxThinkingLevel = ctx.thinkingLevel;
 		installedFooter = true;
 
 		ctx.ui.setFooter((tui, theme, footerData) => {
@@ -392,6 +396,17 @@ export function createCustomFooterExtension(
 						const effectiveCwd =
 							typeof sessionManager.getCwd === "function" ? sessionManager.getCwd() : ctx.cwd;
 
+						const liveModel = ctx.model;
+						if (liveModel !== lastObservedCtxModel) {
+							lastObservedCtxModel = liveModel;
+							activeModel = liveModel;
+						}
+						const liveThinkingLevel = ctx.thinkingLevel;
+						if (liveThinkingLevel !== lastObservedCtxThinkingLevel) {
+							lastObservedCtxThinkingLevel = liveThinkingLevel;
+							activeThinkingLevel = liveThinkingLevel;
+						}
+
 						return renderFooterLines({
 							width,
 							theme,
@@ -440,7 +455,9 @@ export function createCustomFooterExtension(
 		ensureRuntimeActive();
 		reloadConfig(ctx);
 		activeModel = ctx.model;
+		lastObservedCtxModel = ctx.model;
 		activeThinkingLevel = ctx.thinkingLevel;
+		lastObservedCtxThinkingLevel = ctx.thinkingLevel;
 		statsVersion++;
 		emitReady();
 		applyFooterState(ctx);
@@ -448,12 +465,15 @@ export function createCustomFooterExtension(
 
 	pi.on("model_select", (event, ctx) => {
 		activeModel = event.model;
+		lastObservedCtxModel = ctx.model;
 		activeThinkingLevel = ctx.thinkingLevel;
+		lastObservedCtxThinkingLevel = ctx.thinkingLevel;
 		requestFooterRender?.();
 	});
 
-	pi.on("thinking_level_select", (event, _ctx) => {
+	pi.on("thinking_level_select", (event, ctx) => {
 		activeThinkingLevel = event.level;
+		lastObservedCtxThinkingLevel = ctx.thinkingLevel;
 		requestFooterRender?.();
 	});
 

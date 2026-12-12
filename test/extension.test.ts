@@ -470,3 +470,51 @@ test("Pi 1.8.0 integration: appendUsage cache invalidation, modifyOtherKeys UI i
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("reconciles live ctx.model and ctx.thinkingLevel refreshes without model_select while preserving event-only updates", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-cf-live-model-"));
+	try {
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(projectDir, { recursive: true });
+
+		const h = createMockHarness({ cwd: projectDir });
+		h.ctx.model = { id: "qwen3.8", provider: "llama.cpp", reasoning: false, contextWindow: 64000 };
+		h.ctx.thinkingLevel = "off";
+		h.ctx.getContextUsage = () => ({
+			tokens: 6400,
+			contextWindow: h.ctx.model.contextWindow,
+			percent: 10,
+		});
+
+		createCustomFooterExtension(h.pi, { agentDir, homeDir: root });
+		h.emitLifecycle("session_start");
+
+		const comp = h.mountFooter();
+		const initialLines = comp.render(120);
+		assert.ok(initialLines[1].includes("qwen3.8"));
+		assert.ok(initialLines[1].includes("10.0%/64k"));
+		assert.ok(!initialLines[1].includes("•"));
+
+		// Simulate Pi's _refreshCurrentModelFromRegistry() replacing ctx.model in place without model_select
+		h.ctx.model = { id: "qwen3.8", provider: "llama.cpp", reasoning: true, contextWindow: 128000 };
+		h.ctx.thinkingLevel = "xhigh";
+		const refreshedLines = comp.render(120);
+		assert.ok(refreshedLines[1].includes("10.0%/128k"));
+		assert.ok(refreshedLines[1].includes("qwen3.8 • xhigh"));
+
+		// Event-only model_select / thinking_level_select without mutating ctx.model still takes effect
+		h.emitLifecycle("model_select", {
+			model: { id: "gpt-6.3-astra", provider: "openai-codex", reasoning: true, contextWindow: 272000 },
+		});
+		h.emitLifecycle("thinking_level_select", { level: "high" });
+		const eventOnlyLines = comp.render(120);
+		assert.ok(eventOnlyLines[1].includes("gpt-6.3-astra • high"));
+
+		comp.dispose();
+		h.emitLifecycle("session_shutdown");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
