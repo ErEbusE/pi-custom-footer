@@ -209,3 +209,36 @@ test("resolveUserConfigPath expands tilde agentDir and loadCustomFooterConfig ho
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("rows merge by name while place and legacy slot replace each other atomically", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-custom-footer-rows-"));
+	try {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "project");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		const place = { row: "speed", side: "right" } as const;
+		writeFileSync(join(agentDir, "custom-footer.json"), JSON.stringify({
+			rows: { speed: { order: 25, overflow: "wrap" } },
+			builtIn: { cost: { slot: "top", enabled: false } },
+			items: { a: { place, order: 5 }, b: { slot: "stats" } },
+		}));
+		writeFileSync(join(cwd, ".pi", "custom-footer.json"), JSON.stringify({
+			rows: { speed: { order: 8 }, "bad.name": {}, x: { overflow: "random" } },
+			builtIn: { cost: { place } },
+			items: { a: { slot: "right" }, b: { place }, c: { place: { row: "x", side: "center" } } },
+		}));
+		const { config, warnings } = loadCustomFooterConfig({ agentDir, cwd });
+		assert.deepEqual(config.rows?.speed, { order: 8, overflow: "wrap" });
+		assert.deepEqual(config.builtIn.cost, { enabled: false, place });
+		assert.deepEqual(config.items.a, { slot: "right", order: 5 });
+		assert.deepEqual(config.items.b, { place });
+		assert.equal(config.items.c.place, undefined);
+		assert.equal(warnings.length, 3);
+		assert.deepEqual(loadCustomFooterConfig({ agentDir, cwd, projectTrusted: false }).config.items.a, { place, order: 5 });
+		saveUserFooterConfig(config, { agentDir });
+		assert.deepEqual(loadCustomFooterConfig({ agentDir }).config, config);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

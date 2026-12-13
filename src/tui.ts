@@ -8,16 +8,19 @@
 import {
 	cloneDefaultConfig,
 	compactBuiltInConfig,
+	layoutRows,
+	mergePlacement,
+	slotPlacement,
+	type LayoutSlot,
 	resolveBuiltInItem,
 	resolveRegisteredItemState,
 	resolveUnclaimedItemState,
 	type ProjectConfigOverrides,
 } from "./config.ts";
 import {
-	BUILT_IN_DEFAULTS,
 	BUILT_IN_TAGS,
 	FOOTER_SLOTS,
-	VISIBLE_FOOTER_SLOTS,
+	isVisibleSlot,
 } from "./registry.ts";
 import type {
 	BuiltInTag,
@@ -34,11 +37,11 @@ import type {
 
 export type ConfiguratorRow =
 	| { kind: "default-slot" }
-	| { kind: "header"; slot: VisibleFooterSlot; count: number }
+	| { kind: "header"; slot: LayoutSlot; count: number }
 	| {
 			kind: "builtin";
 			tag: BuiltInTag;
-			slot: VisibleFooterSlot;
+			slot: LayoutSlot;
 			order: number;
 			enabled: boolean;
 			seq: number;
@@ -49,7 +52,7 @@ export type ConfiguratorRow =
 			key: string;
 			statusKey?: string;
 			label: string;
-			slot: VisibleFooterSlot;
+			slot: LayoutSlot;
 			order: number;
 			enabled: boolean;
 			seq: number;
@@ -122,6 +125,7 @@ export function cloneFooterConfig(config: CustomFooterConfig): CustomFooterConfi
 	return {
 		enabled: config.enabled,
 		defaultStatusSlot: config.defaultStatusSlot,
+		...(config.rows ? { rows: structuredClone(config.rows) } : {}),
 		builtIn,
 		items,
 	};
@@ -196,18 +200,21 @@ export class FooterConfiguratorController {
 		return this.getRows()[this.selectedIndex]?.kind === "default-slot";
 	}
 
-	private buildSlotBuckets(): Record<VisibleFooterSlot, SlotItemRow[]> {
-		const buckets: Record<VisibleFooterSlot, SlotItemRow[]> = {
-			top: [],
-			stats: [],
-			right: [],
-			status: [],
+	private buildSlotBuckets(): Map<LayoutSlot, SlotItemRow[]> {
+		const buckets = new Map<LayoutSlot, SlotItemRow[]>();
+		const bucket = (slot: LayoutSlot) => {
+			let items = buckets.get(slot);
+			if (!items) {
+				items = [];
+				buckets.set(slot, items);
+			}
+			return items;
 		};
 
 		for (let i = 0; i < BUILT_IN_TAGS.length; i++) {
 			const tag = BUILT_IN_TAGS[i];
 			const spec = resolveBuiltInItem(tag, this.working);
-			buckets[spec.slot].push({
+			bucket(spec.slot).push({
 				kind: "builtin",
 				tag,
 				slot: spec.slot,
@@ -229,7 +236,7 @@ export class FooterConfiguratorController {
 				item.statusKey && item.statusKey !== item.id
 					? `ext:${item.id} (${item.statusKey})`
 					: `ext:${item.id}`;
-			buckets[state.slot].push({
+			bucket(state.slot).push({
 				kind: "item",
 				key: item.id,
 				statusKey: item.statusKey,
@@ -249,7 +256,7 @@ export class FooterConfiguratorController {
 			const fromProject = Boolean(
 				this.projectOverrides && Object.hasOwn(this.projectOverrides.items, key),
 			);
-			buckets[state.slot].push({
+			bucket(state.slot).push({
 				kind: "item",
 				key,
 				statusKey: key,
@@ -263,8 +270,8 @@ export class FooterConfiguratorController {
 			});
 		}
 
-		for (const slot of VISIBLE_FOOTER_SLOTS) {
-			buckets[slot].sort(
+		for (const items of buckets.values()) {
+			items.sort(
 				(a, b) => a.order - b.order || a.seq - b.seq || a.sortKey.localeCompare(b.sortKey),
 			);
 		}
@@ -272,11 +279,22 @@ export class FooterConfiguratorController {
 		return buckets;
 	}
 
+	private positions(buckets: Map<LayoutSlot, SlotItemRow[]>): LayoutSlot[] {
+		// Preserve v1 +/- cycling on unconfigured installations. Declaring a
+		// row in JSON exposes both sides, even when they are empty.
+		return layoutRows(this.working, buckets.keys()).flatMap(({ row, left, right }) =>
+			[left, right].filter((slot) =>
+				isVisibleSlot(slot) || this.working.rows?.[row] !== undefined ||
+				buckets.has(slot) || !["top", "status"].includes(row),
+			),
+		);
+	}
+
 	getRows(): ConfiguratorRow[] {
 		const buckets = this.buildSlotBuckets();
 		const rows: ConfiguratorRow[] = [{ kind: "default-slot" }];
-		for (const slot of VISIBLE_FOOTER_SLOTS) {
-			const entries = buckets[slot];
+		for (const slot of this.positions(buckets)) {
+			const entries = buckets.get(slot) ?? [];
 			rows.push({ kind: "header", slot, count: entries.length });
 			rows.push(...entries);
 		}
@@ -372,28 +390,15 @@ export class FooterConfiguratorController {
 	}
 
 	private updateBuiltInOverride(tag: BuiltInTag, patch: Partial<SlotItemConfig>): void {
-		const current = resolveBuiltInItem(tag, this.working);
-		const next: SlotItemConfig = {
-			enabled: patch.enabled ?? current.enabled,
-			slot: patch.slot ?? current.slot,
-			order: patch.order ?? current.order,
-		};
-		const def = BUILT_IN_DEFAULTS[tag];
-		const compact: SlotItemConfig = {};
-		if (next.enabled !== true) compact.enabled = next.enabled;
-		if (next.slot !== def.slot) compact.slot = next.slot;
-		if (next.order !== def.order) compact.order = next.order;
-
-		if (Object.keys(compact).length === 0) {
-			delete this.working.builtIn[tag];
-		} else {
-			this.working.builtIn[tag] = compact;
-		}
+		const next = mergePlacement(this.working.builtIn[tag], patch);
+		const compact = compactBuiltInConfig({ [tag]: next })[tag];
+		if (compact) this.working.builtIn[tag] = compact;
+		else delete this.working.builtIn[tag];
 	}
 
 	private updateItemOverride(key: string, patch: Partial<FooterItemConfig>): void {
 		const prev = this.working.items[key] ?? {};
-		this.working.items[key] = { ...prev, ...patch };
+		this.working.items[key] = mergePlacement(prev, patch);
 	}
 
 	private setRowOrder(row: SlotItemRow, order: number): void {
@@ -447,21 +452,18 @@ export class FooterConfiguratorController {
 		}
 
 		const id = rowIdentity(row)!;
-		const idx = VISIBLE_FOOTER_SLOTS.indexOf(row.slot);
-		const nextSlot =
-			VISIBLE_FOOTER_SLOTS[
-				(idx + delta + VISIBLE_FOOTER_SLOTS.length) % VISIBLE_FOOTER_SLOTS.length
-			];
-
 		const buckets = this.buildSlotBuckets();
-		const targetItems = buckets[nextSlot];
+		const positions = this.positions(buckets);
+		const idx = positions.indexOf(row.slot);
+		const nextSlot = positions[(idx + delta + positions.length) % positions.length];
+		const targetItems = buckets.get(nextSlot) ?? [];
 		const nextOrder =
 			targetItems.length > 0 ? Math.max(...targetItems.map((entry) => entry.order)) + 10 : 10;
 
 		if (row.kind === "builtin") {
-			this.updateBuiltInOverride(row.tag, { slot: nextSlot, order: nextOrder });
+			this.updateBuiltInOverride(row.tag, { ...slotPlacement(nextSlot), order: nextOrder });
 		} else {
-			this.updateItemOverride(row.key, { slot: nextSlot, order: nextOrder });
+			this.updateItemOverride(row.key, { ...slotPlacement(nextSlot), order: nextOrder });
 		}
 
 		this.focusIdentity(id);
@@ -475,7 +477,7 @@ export class FooterConfiguratorController {
 
 		const id = rowIdentity(row)!;
 		const buckets = this.buildSlotBuckets();
-		const slotItems = buckets[row.slot];
+		const slotItems = buckets.get(row.slot) ?? [];
 		const pos = slotItems.findIndex((entry) => rowIdentity(entry) === id);
 		const targetPos = pos + (delta < 0 ? -1 : 1);
 		if (pos === -1 || targetPos < 0 || targetPos >= slotItems.length) {
@@ -529,7 +531,8 @@ export class FooterConfiguratorController {
 	}
 
 	resetDefaults(): void {
-		this.working = cloneDefaultConfig();
+		// Rows are authored in JSON, not edited by this controller.
+		this.working = { ...cloneDefaultConfig(), rows: this.working.rows };
 		this.lastActiveDefaultSlot = "status";
 		this.clampSelection(this.getRows());
 		this.commitPreview();
@@ -675,34 +678,47 @@ export function applyConfiguratorToRawConfig(
 	saved: CustomFooterConfig,
 	initial?: CustomFooterConfig,
 ): void {
-	raw.defaultStatusSlot = saved.defaultStatusSlot;
-	raw.builtIn = compactBuiltInConfig(saved.builtIn);
+	// The preview is a merged user + project snapshot. Persist only fields
+	// actually edited here, never a project's implicit position or row policy.
+	if (saved.defaultStatusSlot !== initial?.defaultStatusSlot) raw.defaultStatusSlot = saved.defaultStatusSlot;
 
-	const nextItems: Record<string, unknown> =
-		typeof raw.items === "object" && raw.items !== null && !Array.isArray(raw.items)
-			? { ...(raw.items as Record<string, unknown>) }
-			: {};
-
-	if (initial) {
-		for (const key of Object.keys(initial.items)) {
-			if (!Object.hasOwn(saved.items, key)) {
-				delete nextItems[key];
-			}
+	function patchGroup(
+		name: "items" | "builtIn",
+		before: Record<string, SlotItemConfig>,
+		after: Record<string, SlotItemConfig>,
+	) {
+		const group = raw[name];
+		const next: Record<string, unknown> = typeof group === "object" && group && !Array.isArray(group)
+			? { ...group } : {};
+		for (const key of Object.keys(before)) {
+			if (!Object.hasOwn(after, key)) delete next[key];
 		}
+		for (const [key, item] of Object.entries(after)) {
+			const prev = before[key];
+			const current = next[key];
+			const patch: Record<string, unknown> = typeof current === "object" && current && !Array.isArray(current)
+				? { ...current } : {};
+			let changed = false;
+			for (const field of ["enabled", "order"] as const) {
+				if (prev?.[field] === item[field]) continue;
+				changed = true;
+				if (item[field] === undefined) delete patch[field];
+				else patch[field] = item[field];
+			}
+			if (prev?.slot !== item.slot || prev?.place?.row !== item.place?.row || prev?.place?.side !== item.place?.side) {
+				changed = true;
+				delete patch.slot;
+				delete patch.place;
+				if (item.place) patch.place = item.place;
+				else if (item.slot) patch.slot = item.slot;
+			}
+			if (changed) next[key] = patch;
+		}
+		raw[name] = next;
 	}
 
-	for (const [key, item] of Object.entries(saved.items)) {
-		const prev =
-			typeof nextItems[key] === "object" && nextItems[key] !== null && !Array.isArray(nextItems[key])
-				? { ...(nextItems[key] as Record<string, unknown>) }
-				: {};
-		if (item.enabled !== undefined) prev.enabled = item.enabled;
-		if (item.slot !== undefined) prev.slot = item.slot;
-		if (item.order !== undefined) prev.order = item.order;
-		nextItems[key] = prev;
-	}
-
-	raw.items = nextItems;
+	patchGroup("builtIn", compactBuiltInConfig(initial?.builtIn ?? {}), compactBuiltInConfig(saved.builtIn));
+	patchGroup("items", initial?.items ?? {}, saved.items);
 }
 
 export { BUILT_IN_TAGS };

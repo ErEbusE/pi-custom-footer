@@ -8,6 +8,8 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
+	layoutRows,
+	type LayoutSlot,
 	resolveBuiltInItem,
 	resolveRegisteredItemState,
 	resolveUnclaimedItemState,
@@ -27,7 +29,6 @@ import type {
 	SessionUsageTotals,
 	StatusRouteConfig,
 	TuiTextHelpers,
-	VisibleFooterSlot,
 } from "./types.ts";
 
 const ANSI_SGR_PATTERN = /\x1b\[[0-9;]*m/;
@@ -120,87 +121,48 @@ export function wrapStatsParts(
 	return lines;
 }
 
+// Complete the left layout first. A right label may use only spare cells on
+// the final physical line; it must never reflow or fragment a left item.
+function buildRow(
+	parts: string[],
+	right: string,
+	width: number,
+	helpers: TuiTextHelpers,
+	clipEllipsis?: string,
+	withoutProvider?: () => string,
+): string[] {
+	if (width <= 0) return [];
+	const { visibleWidth, truncateToWidth } = helpers;
+	const left = clipEllipsis === undefined
+		? wrapStatsParts(parts, width, helpers)
+		: [truncateToWidth(parts.join(" "), width, clipEllipsis)];
+	// Some terminal helpers return a two-cell grapheme on a one-cell line.
+	const lines = left
+		.map((line) => visibleWidth(line) > width ? truncateToWidth(line, width, "") : line)
+		.filter((line) => visibleWidth(line) > 0 && visibleWidth(line) <= width);
+	if (!right) return lines;
+
+	const last = lines.at(-1) ?? "";
+	const leftWidth = visibleWidth(last);
+	const budget = width - leftWidth - (leftWidth ? 2 : 0);
+	if (budget <= 0) return lines;
+	if (withoutProvider && visibleWidth(right) > budget) right = withoutProvider();
+	const label = truncateToWidth(right, budget, "");
+	const labelWidth = visibleWidth(label);
+	if (!labelWidth || labelWidth > budget) return lines;
+	const padding = " ".repeat(width - leftWidth - labelWidth);
+	if (last) lines.pop();
+	lines.push(last + padding + label);
+	return lines;
+}
+
 export function buildStatsLines(
 	parts: string[],
 	right: string,
 	width: number,
 	helpers: TuiTextHelpers,
 ): string[] {
-	if (width <= 0) return [];
-
-	if (!right) {
-		return wrapStatsParts(parts, width, helpers);
-	}
-
-	const rightWidth = helpers.visibleWidth(right);
-	if (parts.length === 0) {
-		if (rightWidth <= width) {
-			return [`${" ".repeat(width - rightWidth)}${right}`];
-		}
-		return [helpers.truncateToWidth(right, width, "")];
-	}
-
-	const stats = parts.join(" ");
-	const statsWidth = helpers.visibleWidth(stats);
-
-	// Keep Pi's original single-row behavior while the statistics fit: the stats
-	// stay intact and the right-hand label gets only the remaining width.
-	if (statsWidth <= width) {
-		if (statsWidth + 2 + rightWidth <= width) {
-			return [`${stats}${" ".repeat(width - statsWidth - rightWidth)}${right}`];
-		}
-		const available = width - statsWidth - 2;
-		const truncatedRight = available > 0 ? helpers.truncateToWidth(right, available, "") : "";
-		return [
-			`${stats}${" ".repeat(Math.max(0, width - statsWidth - helpers.visibleWidth(truncatedRight)))}${truncatedRight}`,
-		];
-	}
-
-	// For wrapped stats, reserve room for the right-hand label on the final row.
-	// Move a suffix of complete stat items there; earlier items wrap in order.
-	let suffixStart = parts.length;
-	const availableForSuffix = width - rightWidth - 2;
-	for (let index = parts.length - 1; index >= 0; index--) {
-		const suffix = parts.slice(index).join(" ");
-		if (helpers.visibleWidth(suffix) <= availableForSuffix) suffixStart = index;
-		else break;
-	}
-
-	if (suffixStart < parts.length) {
-		const prefixLines = wrapStatsParts(parts.slice(0, suffixStart), width, helpers);
-		const suffix = parts.slice(suffixStart).join(" ");
-		const suffixWidth = helpers.visibleWidth(suffix);
-		return [...prefixLines, `${suffix}${" ".repeat(width - suffixWidth - rightWidth)}${right}`];
-	}
-
-	// If the final stat item cannot share a row with the right-hand label, wrap
-	// it to the available width and truncate the right label only when needed.
-	const last = parts[parts.length - 1];
-	if (!last) return wrapStatsParts(parts, width, helpers);
-	const prefixLines = wrapStatsParts(parts.slice(0, -1), width, helpers);
-	const rightBudget = Math.min(rightWidth, Math.max(0, width - 3));
-	const lastStatsWidth = Math.max(1, width - rightBudget - (rightBudget > 0 ? 2 : 0));
-	const wrappedLast = helpers.wrapTextWithAnsi(last, lastStatsWidth);
-	const precedingLines = [...prefixLines];
-	for (const wrappedLine of wrappedLast.slice(0, -1)) {
-		const previous = precedingLines[precedingLines.length - 1];
-		if (previous && helpers.visibleWidth(previous) + 1 + helpers.visibleWidth(wrappedLine) <= width) {
-			precedingLines[precedingLines.length - 1] = `${previous} ${wrappedLine}`;
-		} else {
-			precedingLines.push(wrappedLine);
-		}
-	}
-	const finalStats = wrappedLast[wrappedLast.length - 1] ?? "";
-	const finalStatsWidth = helpers.visibleWidth(finalStats);
-	const remainingForRight = Math.max(0, width - finalStatsWidth - 2);
-	const truncatedRight =
-		remainingForRight > 0
-			? helpers.truncateToWidth(right, Math.min(rightBudget, remainingForRight), "")
-			: "";
-	const padding = truncatedRight
-		? Math.max(2, width - finalStatsWidth - helpers.visibleWidth(truncatedRight))
-		: 0;
-	return [...precedingLines, `${finalStats}${" ".repeat(padding)}${truncatedRight}`];
+	return buildRow(parts, right, width, helpers);
 }
 
 export interface SessionUsageLike {
@@ -303,7 +265,7 @@ type UnifiedSlotEntry =
 
 function formatSlotText(
 	rawText: string,
-	slot: VisibleFooterSlot,
+	slot: LayoutSlot,
 	options: {
 		color?: FooterColor;
 		preserveAnsi?: boolean;
@@ -407,18 +369,21 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		resolvedBuiltIns.set(tag, resolveBuiltInItem(tag, config));
 	}
 
-	const slotEntries: Record<VisibleFooterSlot, UnifiedSlotEntry[]> = {
-		top: [],
-		stats: [],
-		right: [],
-		status: [],
+	const slotEntries = new Map<LayoutSlot, UnifiedSlotEntry[]>();
+	const entriesFor = (slot: LayoutSlot) => {
+		let entries = slotEntries.get(slot);
+		if (!entries) {
+			entries = [];
+			slotEntries.set(slot, entries);
+		}
+		return entries;
 	};
 	const suppressedBuiltInTags = new Set<BuiltInTag>();
 	const anchorReplacements = new Map<BuiltInTag, OrderedSlotFragment[]>();
 	const claimedStatusKeys = new Set<string>();
 
 	const attachExtensionFragment = (
-		slot: VisibleFooterSlot,
+		slot: LayoutSlot,
 		fragment: OrderedSlotFragment,
 		replaces: readonly BuiltInTag[],
 		followsAnchorOrder: boolean,
@@ -432,7 +397,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			if (existing) existing.push(fragment);
 			else anchorReplacements.set(anchorTag, [fragment]);
 		} else {
-			slotEntries[slot].push({
+			entriesFor(slot).push({
 				kind: "item",
 				order: fragment.order,
 				seq: fragment.seq,
@@ -542,7 +507,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	for (let i = 0; i < BUILT_IN_TAGS.length; i++) {
 		const tag = BUILT_IN_TAGS[i];
 		const spec = resolvedBuiltIns.get(tag)!;
-		slotEntries[spec.slot].push({
+		entriesFor(spec.slot).push({
 			kind: "builtin",
 			tag,
 			order: spec.order,
@@ -565,7 +530,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	const renderBuiltInTag = (
 		tag: BuiltInTag,
 		ctx: {
-			slot: VisibleFooterSlot;
+			slot: LayoutSlot;
 			hasPrecedingInSlot: boolean;
 			hasModelBeforeInSlot: boolean;
 			includeProvider: boolean;
@@ -648,10 +613,10 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 
 	// Unified renderer for any visible slot.
 	const renderSlot = (
-		slot: VisibleFooterSlot,
+		slot: LayoutSlot,
 		options?: { includeProvider?: boolean },
 	): string[] => {
-		const sorted = sortSlotEntries(slotEntries[slot]);
+		const sorted = sortSlotEntries(slotEntries.get(slot) ?? []);
 		const parts: string[] = [];
 		let seenModelInSlot = false;
 
@@ -676,7 +641,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				slot,
 				hasPrecedingInSlot: parts.length > 0,
 				hasModelBeforeInSlot: seenModelInSlot,
-				includeProvider: slot === "right" ? (options?.includeProvider ?? true) : true,
+				includeProvider: options?.includeProvider ?? true,
 			});
 			if (rendered) {
 				parts.push(rendered);
@@ -687,61 +652,24 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		return parts;
 	};
 
-	// 5. Render each slot through the unified pipeline.
-	const topParts = renderSlot("top");
-	const statsParts = renderSlot("stats");
-
-	const providerSpec = resolvedBuiltIns.get("provider")!;
-	const providerNeedsRightWidthCheck =
-		providerSpec.slot === "right" &&
-		providerSpec.enabled &&
-		!suppressedBuiltInTags.has("provider") &&
-		!(anchorReplacements.get("provider")?.length) &&
-		availableProviderCount > 1 &&
-		Boolean(model);
-
-	let rightParts: string[];
-	if (providerNeedsRightWidthCheck) {
-		const candidateWithProvider = renderSlot("right", { includeProvider: true });
-		const leftEstimate = helpers.visibleWidth(statsParts.join(" "));
-		const leftReserve = leftEstimate > 0 ? leftEstimate + 2 : 0;
-		const fitsWithProvider =
-			leftReserve + helpers.visibleWidth(candidateWithProvider.join(" ")) <= width;
-		rightParts = fitsWithProvider
-			? candidateWithProvider
-			: renderSlot("right", { includeProvider: false });
-	} else {
-		rightParts = renderSlot("right", { includeProvider: true });
-	}
-
-	const statusParts = renderSlot("status");
-
-	// 6. Assemble output lines.
+	// 5. Budget each logical row separately. Extension renderers have already
+	// been evaluated, so dropping a provider never re-samples plugin data.
 	const lines: string[] = [];
-	if (topParts.length > 0) {
-		lines.push(
-			helpers.truncateToWidth(
-				topParts.join(" "),
-				width,
-				applyColor("...", "dim", false, "dim", theme),
-			),
-		);
+	const provider = resolvedBuiltIns.get("provider")!;
+	for (const row of layoutRows(config, slotEntries.keys())) {
+		const left = renderSlot(row.left);
+		const right = renderSlot(row.right).join(" ");
+		if (!left.length && !right) continue;
+		lines.push(...buildRow(
+			left,
+			right,
+			width,
+			helpers,
+			row.overflow === "clip" ? applyColor("...", "dim", false, "dim", theme) : undefined,
+			provider.slot === row.right && provider.enabled && !suppressedBuiltInTags.has("provider")
+				? () => renderSlot(row.right, { includeProvider: false }).join(" ")
+				: undefined,
+		));
 	}
-
-	const right = rightParts.join(" ");
-	if (statsParts.length > 0 || right.length > 0) {
-		lines.push(...buildStatsLines(statsParts, right, width, helpers));
-	}
-
-	if (statusParts.length > 0) {
-		lines.push(
-			helpers.truncateToWidth(
-				statusParts.join(" "),
-				width,
-				applyColor("...", "dim", false, "dim", theme),
-			),
-		);
-	}
-
 	return lines;
 }

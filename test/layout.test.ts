@@ -585,3 +585,94 @@ test("renderFooterLines formats subscription cost with (sub) suffix and exposes 
 	assert.equal(observedSub, true);
 	assert.ok(linesZeroCost[1].includes("$0.000 (sub)"));
 });
+
+function namedFixture() {
+	const registry = new FooterRegistry();
+	const config = cloneDefaultConfig();
+	for (const tag of ["cwd", "context", "model", "provider"] as const) config.builtIn[tag] = { enabled: false };
+	const extensionStatuses = new Map<string, string>();
+	const render = (width: number) => renderFooterLines({
+		width, theme: plainTheme, helpers: wideAwareHelpers, config, extensionStatuses,
+		cwd: "/tmp", gitBranch: null, sessionName: undefined, availableProviderCount: 2,
+		model: { id: "model", provider: "api" }, thinkingLevel: undefined,
+		contextUsage: undefined, autoCompactEnabled: false,
+		sessionStats: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+		registeredItems: registry.getItems(), apiStatusRoutes: registry.getStatusRoutes(),
+	});
+	return { config, registry, extensionStatuses, render };
+}
+
+test("each row lays out left items before clipping its own right side, including after resize", () => {
+	const { config, registry, render } = namedFixture();
+	config.rows = { speed: { order: 15, overflow: "wrap" }, empty: { order: 1 } };
+	let calls = 0;
+	registry.register({ id: "one", place: { row: "speed", side: "left" }, text: "10tok/s" });
+	registry.register({ id: "two", place: { row: "speed", side: "left" }, text: "TTFT200ms" });
+	registry.register({ id: "r", place: { row: "speed", side: "right" }, render: () => {
+		calls++;
+		return "gpt-very-long";
+	} });
+	registry.register({ id: "s", slot: "stats", text: "ok" });
+	registry.register({ id: "status", slot: "right", text: "model" });
+	assert.deepEqual(render(16), ["10tok/s", "TTFT200ms  gpt-v", "ok         model"]);
+	assert.equal(calls, 1);
+	assert.deepEqual(render(17), ["10tok/s TTFT200ms", "ok          model"]);
+	assert.deepEqual(render(18), ["10tok/s TTFT200ms", "ok           model"]);
+	assert.deepEqual(render(19), ["10tok/s TTFT200ms", "ok            model"]);
+	assert.deepEqual(render(20), ["10tok/s TTFT200ms  g", "ok             model"]);
+	assert.deepEqual(render(16), ["10tok/s", "TTFT200ms  gpt-v", "ok         model"]);
+	registry.update("r", { visible: false });
+	assert.deepEqual(render(16), ["10tok/s", "TTFT200ms", "ok         model"]);
+	assert.equal(calls, 6);
+});
+
+test("named right side drops provider first; anchors follow moved tags or fall back when empty", () => {
+	const { config, registry, render } = namedFixture();
+	config.builtIn.model = { place: { row: "latency", side: "right" } };
+	config.builtIn.provider = { place: { row: "latency", side: "right" } };
+	registry.register({ id: "left", place: { row: "latency", side: "left" }, text: "A" });
+	registry.register({ id: "alias", replaces: "model", text: "short" });
+	assert.deepEqual(render(14), ["A  (api) short"]);
+	assert.deepEqual(render(13), ["A       short"]);
+	assert.deepEqual(render(7), ["A  shor"]);
+	registry.update("alias", { text: "" });
+	assert.deepEqual(render(7), ["A  mode"]);
+	registry.update("left", { slot: "top" });
+	assert.deepEqual(render(7), ["A", "  model"]);
+	registry.update("left", { place: { row: "latency", side: "left" } });
+	assert.deepEqual(render(7), ["A  mode"]);
+});
+
+test("ANSI, wide chars, a one-cell viewport and native routes respect each row's budget", () => {
+	const { config, registry, extensionStatuses, render } = namedFixture();
+	config.rows = { custom: { overflow: "wrap" } };
+	registry.register({ id: "wide", place: { row: "custom", side: "left" }, text: "\x1b[32m状态\x1b[0m" });
+	registry.routeStatus("speed", { slot: "hidden", place: { row: "custom", side: "right" } });
+	extensionStatuses.set("speed", "😊fast");
+	assert.deepEqual(render(0), []);
+	for (let w = 1; w < 20; w++) {
+		for (const line of render(w)) assert.ok(measureWidth(line) > 0 && measureWidth(line) <= w);
+	}
+	assert.deepEqual(render(7).map(stripAnsi), ["状态"]);
+	assert.deepEqual(render(8).map(stripAnsi), ["状态  😊"]);
+	config.items.speed = { slot: "top" };
+	assert.deepEqual(render(8).map(stripAnsi), ["😊fast", "状态"]);
+});
+
+test("four items sharing one source toggle independently without leaking a claimed native summary", () => {
+	const { config, registry, extensionStatuses, render } = namedFixture();
+	extensionStatuses.set("output-speed", "summary");
+	const ids = ["live", "avg", "ttft", "avgTTFT"];
+	for (const [i, id] of ids.entries()) {
+		registry.register({ id, source: "speed", statusKey: i === 0 ? "output-speed" : undefined,
+			place: { row: i < 2 ? "top" : "perf", side: i % 2 === 0 ? "left" : "right" }, render: () => id });
+	}
+	for (let mask = 0; mask < 16; mask++) {
+		ids.forEach((id, i) => { config.items[id] = { enabled: Boolean(mask & (1 << i)) }; });
+		const lines = render(32);
+		assert.deepEqual(lines.flatMap((line) => line.trim().split(/ +/)), ids.filter((_, i) => mask & (1 << i)));
+		assert.equal(lines.length, Number(Boolean(mask & 3)) + Number(Boolean(mask & 12)));
+	}
+	assert.equal(registry.unregisterSource("speed"), 4);
+	assert.deepEqual(render(32), ["summary"]);
+});

@@ -122,8 +122,7 @@ test("TUI configurator displays clear help guide, moves built-ins via +/-, and i
 	comp.handleInput("left");
 	const rightTags = comp.controller
 		.getRows()
-		.filter((r) => r.kind === "builtin" && r.slot === "right")
-		.map((r) => r.tag);
+		.flatMap((r) => r.kind === "builtin" && r.slot === "right" ? [r.tag] : []);
 	assert.ok(rightTags.indexOf("cost") < rightTags.indexOf("thinking"));
 
 	// Reorder pure registered item `pure-ext` earlier with `←` so it interleaves before `context` in stats
@@ -131,8 +130,8 @@ test("TUI configurator displays clear help guide, moves built-ins via +/-, and i
 	comp.handleInput("left");
 	const statsOrderKeys = comp.controller
 		.getRows()
-		.filter((r) => (r.kind === "builtin" || r.kind === "item") && r.slot === "stats")
-		.map((r) => (r.kind === "builtin" ? r.tag : r.key));
+		.flatMap((r) => (r.kind === "builtin" || r.kind === "item") && r.slot === "stats"
+			? [r.kind === "builtin" ? r.tag : r.key] : []);
 	assert.ok(statsOrderKeys.indexOf("pure-ext") < statsOrderKeys.indexOf("context"));
 
 	// Move unclaimed `build-status` from status -> top via `=` (unshifted `+`), then toggle OFF
@@ -191,8 +190,7 @@ test("TUI configurator handles tied orders cleanly when reordering with ←/→"
 	comp.handleInput("left");
 	const statusKeys = comp.controller
 		.getRows()
-		.filter((r) => r.kind === "item" && r.slot === "status")
-		.map((r) => r.key);
+		.flatMap((r) => r.kind === "item" && r.slot === "status" ? [r.key] : []);
 	assert.deepEqual(statusKeys, ["ext-b", "ext-a"]);
 });
 
@@ -298,4 +296,43 @@ test("TUI configurator decodes Kitty CSI-u and xterm modifyOtherKeys printable k
 	assert.deepEqual(comp.controller.getWorkingConfig().builtIn, {});
 	comp.handleInput("\x1b[113u");
 	assert.equal(finished?.action, "cancel");
+});
+
+test("named sides work with +/- and Space; saving edits never copies untouched project placement", () => {
+	const cfg = cloneDefaultConfig();
+	cfg.rows = { metrics: { order: 25, overflow: "wrap" } };
+	cfg.items.speed = { slot: "right", order: 65 };
+	cfg.items.other = { place: { row: "metrics", side: "left" }, order: 8 };
+	cfg.builtIn.cost = { place: { row: "metrics", side: "right" }, order: 9 };
+	const comp = createFooterConfiguratorComponent({
+		initialConfig: cfg,
+		seenStatusKeys: new Set(["speed", "other"]),
+		registeredItems: [],
+		apiStatusRoutes: new Map(),
+		tui: { requestRender() {} },
+		theme: plainTheme,
+		keybindings: createKeybindings(),
+		helpers: simpleHelpers,
+		matchesKey: (data, key) => data === key,
+		onPreviewChange() {},
+		done() {},
+	});
+	moveToRow(comp, (r) => r.kind === "item" && r.key === "speed");
+	comp.handleInput("+");
+	comp.handleInput("space");
+	assert.deepEqual(comp.controller.getWorkingConfig().items.speed,
+		{ place: { row: "metrics", side: "left" }, order: 18, enabled: false });
+	comp.handleInput("+");
+	comp.handleInput("space");
+	comp.handleInput("left");
+	const saved = comp.controller.getWorkingConfig();
+	assert.deepEqual(saved.items.speed, { place: { row: "metrics", side: "right" }, order: 9, enabled: true });
+	const raw: Record<string, unknown> = { items: { speed: { slot: "right", color: "accent" } } };
+	applyConfiguratorToRawConfig(raw, saved, cfg);
+	assert.deepEqual(raw.items, { speed: { ...saved.items.speed, color: "accent" } });
+	assert.deepEqual(raw.builtIn, { cost: { order: 19 } });
+	assert.equal(raw.rows, undefined);
+	comp.handleInput("+");
+	assert.equal(saved.items.speed.slot, "status");
+	assert.equal(saved.items.speed.place, undefined);
 });

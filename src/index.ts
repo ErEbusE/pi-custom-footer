@@ -3,7 +3,7 @@
  *
  * Replicates Pi's native footer while unifying built-in items, registered
  * plugin items, and native `ctx.ui.setStatus` entries into a single
- * slot + order pipeline (`top`, `stats`, `right`, `status`).
+ * row + side + order pipeline (compatible with all four legacy slots).
  */
 
 import { homedir } from "node:os";
@@ -16,6 +16,7 @@ import {
 import * as piTui from "@earendil-works/pi-tui";
 import {
 	compactBuiltInConfig,
+	layoutSlot,
 	loadCustomFooterConfig,
 	patchUserFooterConfig,
 	type LoadedConfigResult,
@@ -143,7 +144,8 @@ function formatStatusReport(
 			: builtInEntries.map(([tag, cfg]) => {
 					const parts: string[] = [];
 					if (cfg.enabled !== undefined) parts.push(`enabled=${cfg.enabled}`);
-					if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
+					if (cfg.place) parts.push(`place=${layoutSlot(cfg.place)}`);
+					else if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
 					if (cfg.order !== undefined) parts.push(`order=${cfg.order}`);
 					return `  - ${tag}: ${parts.join(", ")}`;
 				})),
@@ -152,7 +154,7 @@ function formatStatusReport(
 			? ["  (none)"]
 			: items.map(
 					(item) =>
-						`  - ${item.id}: slot=${item.slot}, order=${item.order}` +
+						`  - ${item.id}: slot=${item.place ? layoutSlot(item.place) : item.slot}, order=${item.order}` +
 						(item.statusKey ? `, statusKey=${item.statusKey}` : "") +
 						(item.replaces.length > 0 ? `, replaces=${item.replaces.join("+")}` : "") +
 						(item.source ? `, source=${item.source}` : "") +
@@ -166,7 +168,7 @@ function formatStatusReport(
 						`  - ${key}: ` +
 						[
 							route.enabled !== undefined ? `enabled=${route.enabled}` : undefined,
-							route.slot !== undefined ? `slot=${route.slot}` : undefined,
+							route.place ? `place=${layoutSlot(route.place)}` : route.slot !== undefined ? `slot=${route.slot}` : undefined,
 							route.order !== undefined ? `order=${route.order}` : undefined,
 						]
 							.filter(Boolean)
@@ -178,7 +180,8 @@ function formatStatusReport(
 			: itemEntries.map(([key, cfg]) => {
 					const parts: string[] = [];
 					if (cfg.enabled !== undefined) parts.push(`enabled=${cfg.enabled}`);
-					if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
+					if (cfg.place) parts.push(`place=${layoutSlot(cfg.place)}`);
+					else if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
 					if (cfg.order !== undefined) parts.push(`order=${cfg.order}`);
 					if (cfg.replaces !== undefined) {
 						const rep = Array.isArray(cfg.replaces) ? cfg.replaces.join("+") : cfg.replaces;
@@ -365,11 +368,7 @@ export function createCustomFooterExtension(
 						const sessionManager = ctx.sessionManager;
 						const sessionId = sessionManager.getSessionId();
 						const leafId = sessionManager.getLeafId();
-						const entryCount =
-							typeof (sessionManager as { getEntryCount?: () => number }).getEntryCount ===
-							"function"
-								? (sessionManager as { getEntryCount: () => number }).getEntryCount()
-								: undefined;
+						const entryCount = (sessionManager as { getEntryCount?: () => number }).getEntryCount?.();
 
 						if (
 							!cachedStats ||
