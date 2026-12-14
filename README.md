@@ -68,9 +68,10 @@
 这些 ID 需由支持分项模式的 `pi-token-speed` 注册（`/token-speed split`）。配置本身不会创建数据或占用空行。其他插件可用同一方式分别注册多个 ID、共用一个 `source`，让每个 `render` 只读取一次采集得到的共享快照。不要返回四个字符串组成的数组来代替四个注册项：它仍是一个整体。若还需原生回退，保留一次 `setStatus`，只由一个注册项绑定该 `statusKey`。
 
 - 行名由英文字母、数字、下划线、连字符组成，保留键除外。引用未声明的行会自动创建默认行（`order: 100`、`overflow: "clip"`）；同序行按名称排列，空行不输出。
-- `clip` 将左侧截成一行，`wrap` 优先按完整项换行，只有自身比整行更宽的项才拆开。右侧只占最后一条物理行的剩余宽度，左右都有内容时至少留两列。空间不足先去掉内置 provider，再无省略号截短右侧；右侧不会抢左侧宽度，也不会另起一行。只有右侧时直接右对齐。
+- `clip` 将左侧截成一行，`wrap` 优先按完整项换行，只有自身比整行更宽的项才拆开。左右都有内容时至少留两列。右侧通常只用末行余量，空间不足先去掉内置 provider，再裁普通标签；显式 `truncate: false` 的项放不下就省略，不截掉数值单位。
+- 对右侧内置 `model` / `thinking` 保底：`wrap` 行先尝试把末尾的完整左项移到下一行与模型并排，仍放不下时模型区单独右对齐，不拆碎左项；其他右侧项目不会自己触发换行。`clip` 行遇到长路径或分支会预算给模型区，尽量保留目录尾、分支前缀和思考等级。极窄下模型名可缩写。
 - `place` 可用于 `builtIn`、`items`、注册、更新及 `routeStatus`；同一层指定两者时 `place` 优先。高优先级的 `slot` 或 `place` 会整体取代低优先级的位置；`enabled` 与位置独立。
-- 在 JSON 中创建行、设置行序及溢出策略。运行 `/custom-footer reload` 后，`/custom-footer ui` 可在这些行的左右侧之间移动、调序、开关各项。要让空的 `top.right` 或 `status.right` 也参与切换，可声明 `"rows": { "top": {}, "status": {} }`。没有新配置时保留原来的四槽切换顺序。面板的重置不会删除 JSON 声明的行。
+- 在 JSON 中创建行、设置行序及溢出策略。运行 `/custom-footer reload` 后，`/custom-footer ui` 可在这些行的左右侧之间移动、调序、开关各项。要让空的 `top.right` 或 `status.right` 也参与切换，可声明 `"rows": { "top": {}, "status": {} }`。没有新配置时保留原来的四槽切换顺序。面板显示行序和溢出策略，重置仅清除用户文件里的位置、顺序和显示开关，不删除 JSON 声明的行或样式。项目固定的行、位置和排序在面板中不会写回全局；要改它们请编辑项目配置。
 
 ## 安装与快速开始
 
@@ -233,6 +234,7 @@ const unroute = api?.routeStatus("my-status-key", {
 | `slot` | `FooterSlot` | `replaces` 锚点生效槽或 `"stats"` | 目标插槽：`"top" \| "stats" \| "right" \| "status" \| "hidden"` |
 | `statusKey` | `string` | `undefined` | 绑定的 `ctx.ui.setStatus(key, text)` 键名 |
 | `place` | `FooterPlace` | `undefined` | 命名位置，例：`{ row: "performance", side: "right" }`，优先于 `slot` |
+| `truncate` | `boolean` | `true` | 右侧空间不足时是否允许裁切；数值和单位不可分时设为 `false` |
 | `order` | `number` | `100` | 插槽内排序权重（数值越小越靠前） |
 | `text` | `string` | `undefined` | 静态文本或回退文本（当未提供 `render` 且 `statusKey` 无值时使用） |
 | `render` | `(ctx: FooterRenderContext) => string \| string[] \| undefined \| null` | `undefined` | 每次页脚渲染时调用的动态渲染函数 |
@@ -324,7 +326,7 @@ pi.events.emit("custom-footer:register", {
 - `defaultStatusSlot` (`FooterSlot`, 默认 `"status"`)：未被任何注册项或 `items` 覆盖认领的 `ctx.ui.setStatus(key, text)` 默认放入哪个插槽（支持 `"top" | "stats" | "right" | "status" | "hidden"`）。
 - `rows` (`Record<string, FooterRowConfig>`)：按行名覆盖 `{ order?, overflow? }`，详见上方“命名行与左右侧”。
 - `builtIn` (`Partial<Record<BuiltInTag, SlotItemConfig>>`)：按内置项 tag 覆盖 `{ enabled?, slot?, place?, order? }`，其中 `slot` 为可见插槽（`"top" | "stats" | "right" | "status"`）。
-- `items` (`Record<string, FooterItemConfig>`)：按注册项 `id` 或原生 `setStatus` 的 `key` 覆盖 `{ enabled?, slot?, place?, order?, color?, preserveAnsi?, prefix?, suffix?, replaces? }`。
+- `items` (`Record<string, FooterItemConfig>`)：按注册项 `id` 或原生 `setStatus` 的 `key` 覆盖 `{ enabled?, slot?, place?, order?, truncate?, color?, preserveAnsi?, prefix?, suffix?, replaces? }`。
 
 ---
 

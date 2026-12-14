@@ -199,6 +199,7 @@ export class FooterRegistry implements CustomFooterApi {
 		const place = normalizePlace(registration.place);
 		const resolved: ResolvedFooterItem = {
 			...(place ? { place } : {}),
+			...(typeof registration.truncate === "boolean" ? { truncate: registration.truncate } : {}),
 			id,
 			slot: slotExplicit ? registration.slot! : defaultSlot,
 			slotExplicit,
@@ -300,6 +301,7 @@ export class FooterRegistry implements CustomFooterApi {
 
 		const updated: ResolvedFooterItem = {
 			...existing,
+			...(typeof patch.truncate === "boolean" ? { truncate: patch.truncate } : {}),
 			place,
 			slot,
 			slotExplicit,
@@ -358,6 +360,7 @@ export class FooterRegistry implements CustomFooterApi {
 				: isRecord(route)
 					? {
 							...(typeof route.enabled === "boolean" ? { enabled: route.enabled } : {}),
+							...(typeof route.truncate === "boolean" ? { truncate: route.truncate } : {}),
 							...(place ? { place } : {}),
 							...(!place && isValidSlot(route.slot) ? { slot: route.slot } : {}),
 							...(typeof route.order === "number" && Number.isFinite(route.order)

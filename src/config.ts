@@ -71,7 +71,7 @@ export function layoutRows(config: CustomFooterConfig, slots: Iterable<LayoutSlo
 	}
 	return Array.from(names, (row) => {
 		const defaults = Object.hasOwn(DEFAULT_ROWS, row) ? DEFAULT_ROWS[row] : undefined;
-		const options = config.rows?.[row];
+		const options = config.rows && Object.hasOwn(config.rows, row) ? config.rows[row] : undefined;
 		return {
 			row,
 			left: layoutSlot({ row, side: "left" }),
@@ -107,6 +107,7 @@ export interface ResolvedExtensionItemState {
 }
 
 export interface ProjectConfigOverrides {
+	rows?: Record<string, FooterRowConfig>;
 	defaultStatusSlot?: FooterSlot;
 	builtIn: Partial<Record<BuiltInTag, SlotItemConfig>>;
 	items: Record<string, FooterItemConfig>;
@@ -296,7 +297,9 @@ export function compactBuiltInConfig(
 		if (raw.enabled !== undefined && raw.enabled !== true) {
 			entry.enabled = raw.enabled;
 		}
-		if (raw.place) entry.place = raw.place;
+		if (raw.place) {
+			if (layoutSlot(raw.place) !== def.slot) entry.place = raw.place;
+		}
 		else if (raw.slot !== undefined && raw.slot !== def.slot) {
 			entry.slot = raw.slot;
 		}
@@ -400,6 +403,10 @@ function parseItemConfig(
 	}
 
 	const item: FooterItemConfig = parseSlotItemFields(value, label, warnings);
+	if ("truncate" in value) {
+		if (typeof value.truncate === "boolean") item.truncate = value.truncate;
+		else warnings.push(`${label}.truncate: expected boolean`);
+	}
 
 	if ("color" in value) {
 		if (typeof value.color === "string" && value.color.trim().length > 0) {
@@ -494,6 +501,7 @@ function applyPartialConfig(
 					else warnings.push(`${label}.overflow: expected clip or wrap`);
 				}
 				rows[name] = options;
+				if (overridesOut) (overridesOut.rows ??= {})[name] = { ...options };
 			}
 		}
 	}

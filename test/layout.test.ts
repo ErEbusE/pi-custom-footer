@@ -586,7 +586,7 @@ test("renderFooterLines formats subscription cost with (sub) suffix and exposes 
 	assert.ok(linesZeroCost[1].includes("$0.000 (sub)"));
 });
 
-function namedFixture() {
+function namedFixture({ thinking = false } = {}) {
 	const registry = new FooterRegistry();
 	const config = cloneDefaultConfig();
 	for (const tag of ["cwd", "context", "model", "provider"] as const) config.builtIn[tag] = { enabled: false };
@@ -594,7 +594,7 @@ function namedFixture() {
 	const render = (width: number) => renderFooterLines({
 		width, theme: plainTheme, helpers: wideAwareHelpers, config, extensionStatuses,
 		cwd: "/tmp", gitBranch: null, sessionName: undefined, availableProviderCount: 2,
-		model: { id: "model", provider: "api" }, thinkingLevel: undefined,
+		model: { id: "model", provider: "api", reasoning: thinking }, thinkingLevel: thinking ? "high" : undefined,
 		contextUsage: undefined, autoCompactEnabled: false,
 		sessionStats: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
 		registeredItems: registry.getItems(), apiStatusRoutes: registry.getStatusRoutes(),
@@ -636,11 +636,11 @@ test("named right side drops provider first; anchors follow moved tags or fall b
 	assert.deepEqual(render(13), ["A       short"]);
 	assert.deepEqual(render(7), ["A  shor"]);
 	registry.update("alias", { text: "" });
-	assert.deepEqual(render(7), ["A  mode"]);
+	assert.deepEqual(render(7), ["A  mod…"]);
 	registry.update("left", { slot: "top" });
 	assert.deepEqual(render(7), ["A", "  model"]);
 	registry.update("left", { place: { row: "latency", side: "left" } });
-	assert.deepEqual(render(7), ["A  mode"]);
+	assert.deepEqual(render(7), ["A  mod…"]);
 });
 
 test("ANSI, wide chars, a one-cell viewport and native routes respect each row's budget", () => {
@@ -675,4 +675,81 @@ test("four items sharing one source toggle independently without leaking a claim
 	}
 	assert.equal(registry.unregisterSource("speed"), 4);
 	assert.deepEqual(render(32), ["summary"]);
+});
+
+test("phone-width stats preserve model and thinking without fragmenting existing statistics", () => {
+	const { config, registry, render } = namedFixture({ thinking: true });
+	config.builtIn.model = {};
+	config.builtIn.thinking = {};
+	config.builtIn.provider = {};
+	const long = "A".repeat(37);
+	registry.register({ id: "prefix", slot: "stats", text: long, order: 1 });
+	registry.register({ id: "tail", slot: "stats", text: "TTFT200ms", order: 2 });
+	for (const width of [40, 48, 50, 60]) {
+		const lines = render(width);
+		const visible = lines.map(stripAnsi).join(" ");
+		assert.ok(visible.includes(long));
+		assert.ok(visible.includes("TTFT200ms"));
+		assert.ok(visible.includes("model • high"));
+		assert.ok(lines.every((line) => measureWidth(line) <= width));
+	}
+	assert.deepEqual(render(48), [long, "TTFT200ms" + " ".repeat(27) + "model • high"]);
+	config.builtIn.model = { place: { row: "t", side: "right" } };
+	config.builtIn.thinking = { place: { row: "t", side: "right" } };
+	config.rows = { t: { overflow: "wrap" } };
+	registry.register({ id: "full", place: { row: "t", side: "left" }, text: "L".repeat(50) });
+	assert.equal(render(50).at(-1)?.trim(), "model • high");
+});
+
+test("explicit atomic right values do not lose units; ordinary native labels may still clip", () => {
+	const { registry, extensionStatuses, config, render } = namedFixture();
+	const left = "L".repeat(19);
+	registry.register({ id: "left", place: { row: "metrics", side: "left" }, text: left });
+	registry.register({ id: "ttft", place: { row: "metrics", side: "right" }, text: "TTFT120ms", truncate: false });
+	assert.deepEqual(render(27), [left]);
+	assert.deepEqual(render(30), [left + "  TTFT120ms"]);
+
+	extensionStatuses.set("ext-progress", "Loading build");
+	config.items["ext-progress"] = { place: { row: "metrics", side: "right" }, order: 110 };
+	assert.deepEqual(render(27), [left + "  Loadin"]);
+	config.items["ext-progress"].truncate = false;
+	assert.deepEqual(render(27), [left]);
+});
+
+test("clip rows compress the path tail and branch prefix to show right-hand model and thinking", () => {
+	const config = cloneDefaultConfig();
+	config.builtIn.model = { place: { row: "top", side: "right" } };
+	config.builtIn.thinking = { place: { row: "top", side: "right" } };
+	config.builtIn.provider = { place: { row: "top", side: "right" } };
+	config.builtIn.context = { enabled: false };
+	for (const width of [40, 50, 60]) {
+		const [line] = renderFooterLines({
+			config, width, theme: plainTheme, helpers: wideAwareHelpers,
+			cwd: "/home/chats/extra/very-long/absolute/path/project", gitBranch: "feat/very-long-feature-name",
+			sessionName: undefined, model: { id: "gpt-model-code", provider: "api", reasoning: true },
+			thinkingLevel: "high", contextUsage: undefined, autoCompactEnabled: false,
+			availableProviderCount: 2, sessionStats: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+			extensionStatuses: new Map(), registeredItems: [],
+		});
+		assert.match(line, /…\/project/);
+		assert.match(line, /\(feat\//);
+		assert.match(line, width === 40 ? /gpt-model-co… • high$/ : /gpt-model-code • high$/);
+		assert.ok(measureWidth(line) <= width);
+	}
+});
+
+test("native statuses use the map's latest value and only explicit binding claims a native key", () => {
+	const { registry, extensionStatuses, render } = namedFixture();
+	extensionStatuses.set("io", "old");
+	extensionStatuses.set("io", "latest");
+	registry.register({ id: "io", text: "distinct" });
+	assert.deepEqual(render(60), ["distinct", "latest"]);
+	registry.update("io", { statusKey: "io" });
+	assert.deepEqual(render(60), ["latest"]);
+	registry.update("io", { visible: false });
+	assert.deepEqual(render(60), []);
+	registry.unregister("io");
+	assert.deepEqual(render(60), ["latest"]);
+	extensionStatuses.delete("io");
+	assert.deepEqual(render(60), []);
 });

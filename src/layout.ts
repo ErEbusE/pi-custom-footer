@@ -121,38 +121,138 @@ export function wrapStatsParts(
 	return lines;
 }
 
-// Complete the left layout first. A right label may use only spare cells on
-// the final physical line; it must never reflow or fragment a left item.
+type Part = {
+	text: string;
+	truncate?: boolean;
+	tag?: BuiltInTag;
+	compact?: (width: number) => string;
+};
+
+function makePart(text: string): Part { return { text }; }
+function isProtected(part: Part): boolean { return part.tag === "model" || part.tag === "thinking"; }
+
+function partsWidth(parts: Part[], { visibleWidth }: TuiTextHelpers): number {
+	return visibleWidth(parts.map((part) => part.text).join(" "));
+}
+
+function fitRight(parts: Part[], width: number, helpers: TuiTextHelpers): string {
+	const { visibleWidth, truncateToWidth } = helpers;
+	if (width <= 0) return "";
+	if (partsWidth(parts, helpers) <= width) return parts.map((part) => part.text).join(" ");
+
+	// Shorten the model before sacrificing a separable thinking label. At
+	// extremely small widths there is no space to show both.
+	let protectedParts = parts.filter(isProtected);
+	if (partsWidth(protectedParts, helpers) > width) {
+		const model = protectedParts.find((p) => p.tag === "model");
+		const thinking = protectedParts.find((p) => p.tag === "thinking");
+		const modelBudget = thinking ? width - visibleWidth(thinking.text) - 1 : width;
+		if (model && modelBudget >= 4) {
+			protectedParts = [{ ...model, text: truncateToWidth(model.text, modelBudget, "…") }, ...(thinking ? [thinking] : [])];
+		} else if (model) {
+			protectedParts = [{ ...model, text: truncateToWidth(model.text, width, width > 3 ? "…" : "") }];
+		} else if (thinking) {
+			protectedParts = [{ ...thinking, text: truncateToWidth(thinking.text, width, "") }];
+		}
+		if (partsWidth(protectedParts, helpers) > width) return "";
+		return protectedParts.map((p) => p.text).join(" ");
+	}
+
+	const fitted: string[] = [];
+	let used = 0;
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
+		const laterProtected = parts.slice(i + 1).filter(isProtected);
+		const reserve = laterProtected.length ? partsWidth(laterProtected, helpers) + 1 : 0;
+		const gap = fitted.length ? 1 : 0;
+		const budget = width - used - gap - reserve;
+		if (budget <= 0) continue;
+		const fullWidth = visibleWidth(part.text);
+		const label = fullWidth <= budget ? part.text :
+			part.truncate === false ? "" : truncateToWidth(part.text, budget, "");
+		const size = visibleWidth(label);
+		if (!size || size > budget) continue;
+		fitted.push(label);
+		used += gap + size;
+	}
+	return fitted.join(" ");
+}
+
+function clipLeft(parts: Part[], width: number, helpers: TuiTextHelpers, ellipsis: string): string {
+	const { visibleWidth, truncateToWidth } = helpers;
+	if (partsWidth(parts, helpers) <= width) return parts.map((p) => p.text).join(" ");
+	const compact = [...parts];
+	for (let i = 0; i < compact.length; i++) {
+		const part = compact[i];
+		if (!part.compact) continue;
+		const before = compact.slice(0, i);
+		const after = compact.slice(i + 1).filter((p) => p.compact);
+		// Give a following branch enough room for a useful prefix before
+		// collapsing the whole line into an ellipsis.
+		const reserve = after.reduce((sum, p) => sum + Math.min(8, visibleWidth(p.text)) + 1, 0);
+		const budget = width - (before.length ? partsWidth(before, helpers) + 1 : 0) - reserve;
+		const label = budget > 0 ? part.compact(budget) : "";
+		compact[i] = { ...part, text: label };
+	}
+	return truncateToWidth(compact.map((p) => p.text).filter(Boolean).join(" "), width, ellipsis);
+}
+
+// Prioritize left layout, with a narrow exception for the built-in model group.
+// A registered/native right label alone never adds a physical line.
 function buildRow(
-	parts: string[],
-	right: string,
+	parts: Part[],
+	rightParts: Part[],
 	width: number,
 	helpers: TuiTextHelpers,
 	clipEllipsis?: string,
-	withoutProvider?: () => string,
 ): string[] {
 	if (width <= 0) return [];
 	const { visibleWidth, truncateToWidth } = helpers;
-	const left = clipEllipsis === undefined
-		? wrapStatsParts(parts, width, helpers)
-		: [truncateToWidth(parts.join(" "), width, clipEllipsis)];
-	// Some terminal helpers return a two-cell grapheme on a one-cell line.
+	const protectedParts = rightParts.filter(isProtected);
+	const wrap = clipEllipsis === undefined;
+	let leftBudget = width;
+	if (!wrap && protectedParts.length && parts.some((p) => p.compact) &&
+		partsWidth(parts, helpers) + 2 + partsWidth(protectedParts, helpers) > width) {
+		const reserved = Math.min(partsWidth(protectedParts, helpers), Math.floor(width / 2));
+		leftBudget = Math.max(1, width - reserved - 2);
+	}
+	const left = wrap ? wrapStatsParts(parts.map((p) => p.text), leftBudget, helpers)
+		: [clipLeft(parts, leftBudget, helpers, clipEllipsis)];
 	const lines = left
 		.map((line) => visibleWidth(line) > width ? truncateToWidth(line, width, "") : line)
 		.filter((line) => visibleWidth(line) > 0 && visibleWidth(line) <= width);
-	if (!right) return lines;
+	if (!rightParts.length) return lines;
 
 	const last = lines.at(-1) ?? "";
-	const leftWidth = visibleWidth(last);
-	const budget = width - leftWidth - (leftWidth ? 2 : 0);
-	if (budget <= 0) return lines;
-	if (withoutProvider && visibleWidth(right) > budget) right = withoutProvider();
-	const label = truncateToWidth(right, budget, "");
+	let leftWidth = visibleWidth(last);
+	let budget = width - leftWidth - (leftWidth ? 2 : 0);
+	if (partsWidth(rightParts, helpers) > budget && rightParts.some((p) => p.tag === "provider")) {
+		rightParts = rightParts.filter((p) => p.tag !== "provider");
+	}
+	let leftLine = last;
+
+	if (wrap && last && protectedParts.length && partsWidth(protectedParts, helpers) > budget) {
+		const finalItem = parts.at(-1)?.text;
+		const split = finalItem && last.endsWith(` ${finalItem}`) &&
+			visibleWidth(finalItem) + 2 + partsWidth(protectedParts, helpers) <= width;
+		if (split && finalItem) {
+			lines[lines.length - 1] = last.slice(0, -(finalItem.length + 1));
+			leftLine = finalItem;
+		} else {
+			leftLine = "";
+		}
+		leftWidth = visibleWidth(leftLine);
+		budget = width - leftWidth - (leftWidth ? 2 : 0);
+	}
+
+	const label = fitRight(rightParts, budget, helpers);
 	const labelWidth = visibleWidth(label);
-	if (!labelWidth || labelWidth > budget) return lines;
-	const padding = " ".repeat(width - leftWidth - labelWidth);
-	if (last) lines.pop();
-	lines.push(last + padding + label);
+	if (!labelWidth || labelWidth > budget) {
+		if (leftLine && leftLine !== last) lines.push(leftLine);
+		return lines;
+	}
+	if (leftLine && leftLine === last) lines.pop();
+	lines.push(leftLine + " ".repeat(width - leftWidth - labelWidth) + label);
 	return lines;
 }
 
@@ -162,7 +262,23 @@ export function buildStatsLines(
 	width: number,
 	helpers: TuiTextHelpers,
 ): string[] {
-	return buildRow(parts, right, width, helpers);
+	return buildRow(parts.map(makePart), right ? [makePart(right)] : [], width, helpers);
+}
+
+const pathGraphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function shortenPath(path: string, width: number, { visibleWidth }: TuiTextHelpers): string {
+	if (visibleWidth(path) <= width) return path;
+	const tail = path.split(sep).filter(Boolean).at(-1) ?? path;
+	const prefix = `…${sep}`;
+	if (visibleWidth(prefix + tail) <= width) return prefix + tail;
+	const marker = width > 1 ? "…" : "";
+	let suffix = "";
+	for (const { segment } of Array.from(pathGraphemes.segment(tail)).reverse()) {
+		if (visibleWidth(marker + segment + suffix) > width) break;
+		suffix = segment + suffix;
+	}
+	return marker + suffix;
 }
 
 export interface SessionUsageLike {
@@ -244,7 +360,7 @@ type OrderedSlotFragment = {
 	order: number;
 	seq: number;
 	sortKey: string;
-	rendered: string;
+	rendered: Part;
 };
 
 type UnifiedSlotEntry =
@@ -260,7 +376,7 @@ type UnifiedSlotEntry =
 			order: number;
 			seq: number;
 			sortKey: string;
-			rendered: string;
+			rendered: Part;
 	  };
 
 function formatSlotText(
@@ -457,7 +573,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				order: resolved.order,
 				seq: 1000 + item.seq,
 				sortKey: item.id,
-				rendered: formatted,
+				rendered: { text: formatted, truncate: resolved.override?.truncate ?? item.truncate },
 			},
 			resolved.replaces,
 			resolved.followsAnchorOrder,
@@ -496,7 +612,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				order: resolved.order,
 				seq: unclaimedSeq++,
 				sortKey: key,
-				rendered: formatted,
+				rendered: { text: formatted, truncate: resolved.override?.truncate },
 			},
 			resolved.replaces,
 			resolved.followsAnchorOrder,
@@ -516,7 +632,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		});
 	}
 
-	const sortFragments = (fragments: OrderedSlotFragment[]): string[] =>
+	const sortFragments = (fragments: OrderedSlotFragment[]): Part[] =>
 		[...fragments]
 			.sort((a, b) => a.order - b.order || a.seq - b.seq || a.sortKey.localeCompare(b.sortKey))
 			.map((fragment) => fragment.rendered);
@@ -533,7 +649,6 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 			slot: LayoutSlot;
 			hasPrecedingInSlot: boolean;
 			hasModelBeforeInSlot: boolean;
-			includeProvider: boolean;
 		},
 	): string | undefined => {
 		switch (tag) {
@@ -596,7 +711,7 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				return applyColor(contextText, contextColor, false, "dim", theme);
 			}
 			case "provider":
-				return ctx.includeProvider && availableProviderCount > 1 && model
+				return availableProviderCount > 1 && model
 					? applyColor(`(${model.provider})`, "dim", false, "dim", theme)
 					: undefined;
 			case "model":
@@ -612,12 +727,9 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 	};
 
 	// Unified renderer for any visible slot.
-	const renderSlot = (
-		slot: LayoutSlot,
-		options?: { includeProvider?: boolean },
-	): string[] => {
+	const renderSlot = (slot: LayoutSlot): Part[] => {
 		const sorted = sortSlotEntries(slotEntries.get(slot) ?? []);
-		const parts: string[] = [];
+		const parts: Part[] = [];
 		let seenModelInSlot = false;
 
 		for (const entry of sorted) {
@@ -641,10 +753,20 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 				slot,
 				hasPrecedingInSlot: parts.length > 0,
 				hasModelBeforeInSlot: seenModelInSlot,
-				includeProvider: options?.includeProvider ?? true,
 			});
 			if (rendered) {
-				parts.push(rendered);
+				const tag = entry.tag;
+				const dim = (text: string) => applyColor(text, "dim", false, "dim", theme);
+				let compact: Part["compact"];
+				if (tag === "cwd") {
+					const path = sanitizeSingleLine(formatCwd(cwd, homeDir));
+					compact = (width) => dim(shortenPath(path, width, helpers));
+				} else if (tag === "gitBranch" && safeGitBranch) {
+					compact = (width) => width >= 4
+						? dim(`(${helpers.truncateToWidth(safeGitBranch, width - 2, "…")})`)
+						: helpers.truncateToWidth(rendered, width, "");
+				}
+				parts.push({ text: rendered, tag, compact });
 				if (entry.tag === "model") seenModelInSlot = true;
 			}
 		}
@@ -652,23 +774,14 @@ export function renderFooterLines(input: RenderFooterInput): string[] {
 		return parts;
 	};
 
-	// 5. Budget each logical row separately. Extension renderers have already
-	// been evaluated, so dropping a provider never re-samples plugin data.
+	// 5. Budget each logical row independently.
 	const lines: string[] = [];
-	const provider = resolvedBuiltIns.get("provider")!;
 	for (const row of layoutRows(config, slotEntries.keys())) {
 		const left = renderSlot(row.left);
-		const right = renderSlot(row.right).join(" ");
-		if (!left.length && !right) continue;
-		lines.push(...buildRow(
-			left,
-			right,
-			width,
-			helpers,
+		const right = renderSlot(row.right);
+		if (!left.length && !right.length) continue;
+		lines.push(...buildRow(left, right, width, helpers,
 			row.overflow === "clip" ? applyColor("...", "dim", false, "dim", theme) : undefined,
-			provider.slot === row.right && provider.enabled && !suppressedBuiltInTags.has("provider")
-				? () => renderSlot(row.right, { includeProvider: false }).join(" ")
-				: undefined,
 		));
 	}
 	return lines;

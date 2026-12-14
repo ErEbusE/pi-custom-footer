@@ -104,6 +104,8 @@ export interface FooterItemRegistration {
 	slot?: FooterSlot;
 	/** Named placement, preferred over slot when both are supplied. */
 	place?: FooterPlace;
+	/** On the right, display the entire item or omit it (e.g. a metric and its unit). Defaults to true. */
+	truncate?: boolean;
 	/** Optional native `ctx.ui.setStatus(key, text)` key to bind to. */
 	statusKey?: string;
 	/** Numeric order within the slot (lower renders earlier; defaults to 100). */
@@ -131,6 +133,7 @@ export interface FooterItemRegistration {
 export interface FooterItemUpdate {
 	id: string;
 	place?: FooterPlace;
+	truncate?: boolean;
 	slot?: FooterSlot;
 	statusKey?: string;
 	order?: number;
@@ -150,6 +153,7 @@ export interface ResolvedFooterItem {
 	slot: FooterSlot;
 	slotExplicit: boolean;
 	place?: FooterPlace;
+	truncate?: boolean;
 	statusKey?: string;
 	order: number;
 	seq: number;
@@ -180,6 +184,7 @@ export interface SlotItemConfig {
  * `ctx.ui.setStatus(key, text)` entry (by `statusKey`).
  */
 export interface FooterItemConfig extends SlotItemConfig {
+	truncate?: boolean;
 	color?: FooterColor;
 	preserveAnsi?: boolean;
 	prefix?: string;
@@ -191,6 +196,7 @@ export interface FooterItemConfig extends SlotItemConfig {
  * Programmatic status route configuration passed to `api.routeStatus()`.
  */
 export interface StatusRouteConfig {
+	truncate?: boolean;
 	place?: FooterPlace;
 	enabled?: boolean;
 	slot?: FooterSlot;

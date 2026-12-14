@@ -7,6 +7,7 @@ import {
 	cloneDefaultConfig,
 	compactBuiltInConfig,
 	loadCustomFooterConfig,
+	layoutRows,
 	patchUserFooterConfig,
 	resolveBuiltInItem,
 	resolveUserConfigPath,
@@ -241,4 +242,13 @@ test("rows merge by name while place and legacy slot replace each other atomical
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("row lookups ignore inherited options and compact aliases of built-in defaults", () => {
+	const config = cloneDefaultConfig();
+	config.rows = Object.create({ toString: { order: -5, overflow: "wrap" } });
+	assert.deepEqual(layoutRows(config, ["toString.left"]).at(-1), {
+		row: "toString", left: "toString.left", right: "toString.right", order: 100, overflow: "clip",
+	});
+	assert.deepEqual(compactBuiltInConfig({ cost: { place: { row: "stats", side: "left" } } }), {});
 });

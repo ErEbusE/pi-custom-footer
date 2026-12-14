@@ -88,8 +88,8 @@ test("TUI configurator displays clear help guide, moves built-ins via +/-, and i
 		CONFIGURATOR_HELP_TEXT,
 		"↑/↓ move • ←/→ reorder • +/- slot • Space toggle • r reset • Enter save • Esc cancel",
 	);
-	assert.ok(wideLines.some((line) => line.includes("── top ──")));
-	assert.ok(wideLines.some((line) => line.includes("── stats ──")));
+	assert.ok(wideLines.some((line) => line.includes("── top (order=10, clip) ──")));
+	assert.ok(wideLines.some((line) => line.includes("── stats (order=20, wrap) ──")));
 
 	// On defaultStatusSlot (row 0), both ←/→ and +/- cycle defaultStatusSlot
 	assert.equal(comp.controller.selectedIndex, 0);
@@ -306,6 +306,7 @@ test("named sides work with +/- and Space; saving edits never copies untouched p
 	cfg.builtIn.cost = { place: { row: "metrics", side: "right" }, order: 9 };
 	const comp = createFooterConfiguratorComponent({
 		initialConfig: cfg,
+		projectOverrides: { builtIn: { cost: cfg.builtIn.cost }, items: { other: cfg.items.other } },
 		seenStatusKeys: new Set(["speed", "other"]),
 		registeredItems: [],
 		apiStatusRoutes: new Map(),
@@ -326,13 +327,61 @@ test("named sides work with +/- and Space; saving edits never copies untouched p
 	comp.handleInput("space");
 	comp.handleInput("left");
 	const saved = comp.controller.getWorkingConfig();
-	assert.deepEqual(saved.items.speed, { place: { row: "metrics", side: "right" }, order: 9, enabled: true });
+	assert.deepEqual(saved.items.speed, { place: { row: "metrics", side: "right" }, order: 19, enabled: true });
 	const raw: Record<string, unknown> = { items: { speed: { slot: "right", color: "accent" } } };
 	applyConfiguratorToRawConfig(raw, saved, cfg);
 	assert.deepEqual(raw.items, { speed: { ...saved.items.speed, color: "accent" } });
-	assert.deepEqual(raw.builtIn, { cost: { order: 19 } });
+	assert.deepEqual(raw.builtIn, {}, "project placement never causes a global reorder");
 	assert.equal(raw.rows, undefined);
 	comp.handleInput("+");
 	assert.equal(saved.items.speed.slot, "status");
 	assert.equal(saved.items.speed.place, undefined);
+});
+
+test("reset clears hidden user layout fields while preserving project rules and JSON-only row definitions", () => {
+	const cfg = cloneDefaultConfig();
+	cfg.rows = { activity: { order: 35, overflow: "wrap" } };
+	const project = { defaultStatusSlot: "status" as const, builtIn: { cost: { slot: "stats" as const } }, items: {} };
+	cfg.builtIn.cost = { slot: "stats" };
+	const comp = createFooterConfiguratorComponent({
+		initialConfig: cfg,
+		projectOverrides: project,
+		seenStatusKeys: new Set(["check"]),
+		registeredItems: [],
+		apiStatusRoutes: new Map(),
+		tui: { requestRender() {} }, theme: plainTheme, keybindings: createKeybindings(),
+		helpers: simpleHelpers, matchesKey: (data, key) => data === key,
+		onPreviewChange() {}, done() {},
+	});
+	const raw = {
+		defaultStatusSlot: "right", builtIn: { cost: { slot: "top", explanation: "keep" } },
+		items: { check: { slot: "top", order: 20, color: "accent", truncate: false } }, rows: cfg.rows,
+	};
+	comp.handleInput("r");
+	moveToRow(comp, (row) => row.kind === "item" && row.key === "check");
+	comp.handleInput("space");
+	applyConfiguratorToRawConfig(raw, comp.controller.getWorkingConfig(), cfg, { reset: true, project });
+	assert.equal(raw.defaultStatusSlot, undefined);
+	assert.deepEqual(raw.builtIn, { cost: { explanation: "keep" } });
+	assert.deepEqual(raw.items, { check: { color: "accent", truncate: false, enabled: false } });
+	assert.deepEqual(raw.rows, cfg.rows);
+	assert.equal(comp.controller.getWorkingConfig().builtIn.cost?.slot, "stats");
+});
+
+test("same-named native and registered items appear separately until explicitly bound", () => {
+	const registry = new FooterRegistry();
+	registry.register({ id: "io", text: "independent" });
+	const deps = {
+		initialConfig: cloneDefaultConfig(), seenStatusKeys: new Set(["io"]),
+		registeredItems: registry.getItems(), apiStatusRoutes: new Map(),
+		tui: { requestRender() {} }, theme: plainTheme, keybindings: createKeybindings(),
+		helpers: simpleHelpers, matchesKey: (data: string, key: string) => data === key,
+		onPreviewChange() {}, done() {},
+	};
+	const labels = (regs: typeof deps.registeredItems) =>
+		createFooterConfiguratorComponent({ ...deps, registeredItems: regs }).controller.getRows()
+			.flatMap((row) => row.kind === "item" ? [row.label] : []);
+	assert.deepEqual(labels(registry.getItems()), ["ext:io", "native:io"]);
+	registry.update("io", { statusKey: "io" });
+	assert.deepEqual(labels(registry.getItems()), ["ext:io"]);
 });
