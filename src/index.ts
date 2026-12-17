@@ -3,7 +3,7 @@
  *
  * Replicates Pi's native footer while unifying built-in items, registered
  * plugin items, and native `ctx.ui.setStatus` entries into a single
- * slot + order pipeline (`top`, `stats`, `right`, `status`).
+ * row + side + order pipeline (compatible with all four legacy slots).
  */
 
 import { homedir } from "node:os";
@@ -16,6 +16,12 @@ import {
 import * as piTui from "@earendil-works/pi-tui";
 import {
 	compactBuiltInConfig,
+	layoutSlot,
+	layoutRows,
+	resolveBuiltInItem,
+	resolveRegisteredItemState,
+	resolveUnclaimedItemState,
+	type LayoutSlot,
 	loadCustomFooterConfig,
 	patchUserFooterConfig,
 	type LoadedConfigResult,
@@ -26,6 +32,7 @@ import {
 	type SessionEntryLike,
 } from "./layout.ts";
 import {
+	BUILT_IN_TAGS,
 	CUSTOM_FOOTER_EVENTS,
 	FooterRegistry,
 	installGlobalFooterApi,
@@ -131,19 +138,33 @@ function formatStatusReport(
 ): string {
 	const { config } = loaded;
 	const items = registry.getItems();
-	const apiRoutes = Array.from(registry.getStatusRoutes().entries());
+	const statusRoutes = registry.getStatusRoutes();
+	const apiRoutes = Array.from(statusRoutes.entries());
+	const locations: LayoutSlot[] = [
+		...BUILT_IN_TAGS.map((tag) => resolveBuiltInItem(tag, config).slot),
+		...items.map((item) => resolveRegisteredItemState(item, config, statusRoutes).slot),
+	];
+	const claimedKeys = new Set(items.flatMap((item) => item.statusKey ? [item.statusKey] : []));
+	const itemIds = new Set(items.map((item) => item.id));
+	for (const key of new Set([...seenStatusKeys, ...Object.keys(config.items), ...statusRoutes.keys()])) {
+		if (claimedKeys.has(key) || (itemIds.has(key) && !seenStatusKeys.has(key))) continue;
+		locations.push(resolveUnclaimedItemState(key, config, statusRoutes).slot);
+	}
 	const builtInEntries = Object.entries(compactBuiltInConfig(config.builtIn));
 	const itemEntries = Object.entries(config.items);
 	const lines: string[] = [
 		`Custom footer: ${enabled ? "enabled" : "disabled"}`,
 		`Default slot for unregistered setStatus keys: ${config.defaultStatusSlot}`,
+		"Effective rows:",
+		...layoutRows(config, locations).map(({ row, order, overflow }) => `  - ${row}: order=${order}, overflow=${overflow}`),
 		`Built-in overrides (${builtInEntries.length}):`,
 		...(builtInEntries.length === 0
 			? ["  (all default)"]
 			: builtInEntries.map(([tag, cfg]) => {
 					const parts: string[] = [];
 					if (cfg.enabled !== undefined) parts.push(`enabled=${cfg.enabled}`);
-					if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
+					if (cfg.place) parts.push(`place=${layoutSlot(cfg.place)}`);
+					else if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
 					if (cfg.order !== undefined) parts.push(`order=${cfg.order}`);
 					return `  - ${tag}: ${parts.join(", ")}`;
 				})),
@@ -152,7 +173,7 @@ function formatStatusReport(
 			? ["  (none)"]
 			: items.map(
 					(item) =>
-						`  - ${item.id}: slot=${item.slot}, order=${item.order}` +
+						`  - ${item.id}: ${item.place ? `place=${layoutSlot(item.place)}` : `slot=${item.slot}`}, order=${item.order}` +
 						(item.statusKey ? `, statusKey=${item.statusKey}` : "") +
 						(item.replaces.length > 0 ? `, replaces=${item.replaces.join("+")}` : "") +
 						(item.source ? `, source=${item.source}` : "") +
@@ -166,7 +187,7 @@ function formatStatusReport(
 						`  - ${key}: ` +
 						[
 							route.enabled !== undefined ? `enabled=${route.enabled}` : undefined,
-							route.slot !== undefined ? `slot=${route.slot}` : undefined,
+							route.place ? `place=${layoutSlot(route.place)}` : route.slot !== undefined ? `slot=${route.slot}` : undefined,
 							route.order !== undefined ? `order=${route.order}` : undefined,
 						]
 							.filter(Boolean)
@@ -178,7 +199,8 @@ function formatStatusReport(
 			: itemEntries.map(([key, cfg]) => {
 					const parts: string[] = [];
 					if (cfg.enabled !== undefined) parts.push(`enabled=${cfg.enabled}`);
-					if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
+					if (cfg.place) parts.push(`place=${layoutSlot(cfg.place)}`);
+					else if (cfg.slot !== undefined) parts.push(`slot=${cfg.slot}`);
 					if (cfg.order !== undefined) parts.push(`order=${cfg.order}`);
 					if (cfg.replaces !== undefined) {
 						const rep = Array.isArray(cfg.replaces) ? cfg.replaces.join("+") : cfg.replaces;
@@ -365,11 +387,7 @@ export function createCustomFooterExtension(
 						const sessionManager = ctx.sessionManager;
 						const sessionId = sessionManager.getSessionId();
 						const leafId = sessionManager.getLeafId();
-						const entryCount =
-							typeof (sessionManager as { getEntryCount?: () => number }).getEntryCount ===
-							"function"
-								? (sessionManager as { getEntryCount: () => number }).getEntryCount()
-								: undefined;
+						const entryCount = (sessionManager as { getEntryCount?: () => number }).getEntryCount?.();
 
 						if (
 							!cachedStats ||
@@ -506,6 +524,8 @@ export function createCustomFooterExtension(
 	});
 
 	pi.registerCommand(COMMAND, {
+		getArgumentCompletions: (prefix) => ["toggle", "ui", "config", "status", "reload", "help"]
+			.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
 		description: "Configure and toggle the extensible custom footer",
 		handler: async (args, ctx) => {
 			const tokens = splitCommandArgs(args);
@@ -574,7 +594,7 @@ export function createCustomFooterExtension(
 				}
 
 				const patched = patchUserFooterConfig(
-					(raw) => applyConfiguratorToRawConfig(raw, result.config, snapshot),
+					(raw) => applyConfiguratorToRawConfig(raw, result.config, snapshot, { reset: result.reset, project: loaded.projectOverrides }),
 					{ agentDir: resolveAgentDir(), configDirName, homeDir: deps?.homeDir },
 				);
 

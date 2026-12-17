@@ -16,12 +16,16 @@ import {
 	isValidBuiltInTag,
 	isValidSlot,
 	isVisibleSlot,
+	normalizePlace,
 	normalizeReplaces,
+	validRowName,
 } from "./registry.ts";
 import type {
 	BuiltInTag,
 	CustomFooterConfig,
 	FooterItemConfig,
+	FooterPlace,
+	FooterRowConfig,
 	FooterSlot,
 	ResolvedFooterItem,
 	SlotItemConfig,
@@ -38,16 +42,64 @@ export const DEFAULT_CUSTOM_FOOTER_CONFIG: CustomFooterConfig = {
 	items: {},
 };
 
+// Keep the four v1 identifiers as canonical keys for their original locations.
+// Additional locations have unambiguous row.side keys (row names exclude ".").
+export type LayoutSlot = VisibleFooterSlot | `${string}.${FooterPlace["side"]}`;
+
+export function layoutSlot({ row, side }: FooterPlace): LayoutSlot {
+	if (row === "stats") return side === "left" ? "stats" : "right";
+	if (side === "left" && (row === "top" || row === "status")) return row;
+	return `${row}.${side}`;
+}
+
+export function slotPlacement(slot: LayoutSlot): SlotItemConfig {
+	if (isVisibleSlot(slot)) return { slot };
+	const [row, side] = slot.split(".");
+	return { place: { row, side: side === "right" ? "right" : "left" } };
+}
+
+const DEFAULT_ROWS: Record<string, Required<FooterRowConfig>> = {
+	top: { order: 10, overflow: "clip" },
+	stats: { order: 20, overflow: "wrap" },
+	status: { order: 30, overflow: "clip" },
+};
+
+export function layoutRows(config: CustomFooterConfig, slots: Iterable<LayoutSlot>) {
+	const names = new Set([...Object.keys(DEFAULT_ROWS), ...Object.keys(config.rows ?? {})]);
+	for (const slot of slots) {
+		if (!isVisibleSlot(slot)) names.add(slot.split(".")[0]);
+	}
+	return Array.from(names, (row) => {
+		const defaults = Object.hasOwn(DEFAULT_ROWS, row) ? DEFAULT_ROWS[row] : undefined;
+		const options = config.rows && Object.hasOwn(config.rows, row) ? config.rows[row] : undefined;
+		return {
+			row,
+			left: layoutSlot({ row, side: "left" }),
+			right: layoutSlot({ row, side: "right" }),
+			order: options?.order ?? defaults?.order ?? 100,
+			overflow: options?.overflow ?? defaults?.overflow ?? "clip",
+		};
+	}).sort((a, b) => a.order - b.order || a.row.localeCompare(b.row));
+}
+
+/** A position is atomic: an overriding slot must also clear an inherited place. */
+export function mergePlacement<T extends StatusRouteConfig>(base: T | undefined, patch: T): T {
+	const merged = { ...base, ...patch };
+	if (patch.place) delete merged.slot;
+	else if (patch.slot !== undefined) delete merged.place;
+	return merged;
+}
+
 export interface ResolvedBuiltInSpec {
 	tag: BuiltInTag;
 	enabled: boolean;
-	slot: VisibleFooterSlot;
+	slot: LayoutSlot;
 	order: number;
 }
 
 export interface ResolvedExtensionItemState {
 	enabled: boolean;
-	slot: VisibleFooterSlot;
+	slot: LayoutSlot;
 	order: number;
 	replaces: readonly BuiltInTag[];
 	override: StatusRouteConfig | undefined;
@@ -55,6 +107,7 @@ export interface ResolvedExtensionItemState {
 }
 
 export interface ProjectConfigOverrides {
+	rows?: Record<string, FooterRowConfig>;
 	defaultStatusSlot?: FooterSlot;
 	builtIn: Partial<Record<BuiltInTag, SlotItemConfig>>;
 	items: Record<string, FooterItemConfig>;
@@ -88,7 +141,7 @@ export function resolveBuiltInItem(
 	return {
 		tag,
 		enabled: override?.enabled ?? true,
-		slot: override?.slot ?? def.slot,
+		slot: override?.place ? layoutSlot(override.place) : override?.slot ?? def.slot,
 		order: override?.order ?? def.order,
 	};
 }
@@ -108,11 +161,9 @@ export function mergeItemOverride(
 		statusKey && Object.hasOwn(config.items, statusKey) ? config.items[statusKey] : undefined;
 	const cfgById = id && Object.hasOwn(config.items, id) ? config.items[id] : undefined;
 	if (!apiRoute && !cfgByStatus && !cfgById) return undefined;
-	return {
-		...apiRoute,
-		...cfgByStatus,
-		...cfgById,
-	};
+	return mergePlacement<StatusRouteConfig>(
+		mergePlacement<StatusRouteConfig>(apiRoute, cfgByStatus ?? {}), cfgById ?? {},
+	);
 }
 
 /**
@@ -135,7 +186,7 @@ export function resolveRegisteredItemState(
 		enabled = false;
 	} else if (!item.visible) {
 		enabled = false;
-	} else if (item.slot === "hidden" && !override?.slot) {
+	} else if (item.slot === "hidden" && !item.place && !override?.slot && !override?.place) {
 		enabled = false;
 	} else {
 		enabled = true;
@@ -143,9 +194,13 @@ export function resolveRegisteredItemState(
 
 	const anchorSpec = replaces.length > 0 ? resolveBuiltInItem(replaces[0], config) : undefined;
 
-	let slot: VisibleFooterSlot;
-	if (override?.slot && isVisibleSlot(override.slot)) {
+	let slot: LayoutSlot;
+	if (override?.place) {
+		slot = layoutSlot(override.place);
+	} else if (override?.slot && isVisibleSlot(override.slot)) {
 		slot = override.slot;
+	} else if (item.place) {
+		slot = layoutSlot(item.place);
 	} else if (item.slotExplicit && isVisibleSlot(item.slot)) {
 		slot = item.slot;
 	} else if (anchorSpec) {
@@ -188,7 +243,7 @@ export function resolveUnclaimedItemState(
 		enabled = override.enabled;
 	} else if (override?.slot === "hidden") {
 		enabled = false;
-	} else if (override?.slot !== undefined) {
+	} else if (override?.slot !== undefined || override?.place) {
 		enabled = true;
 	} else if (replaces.length > 0) {
 		enabled = true;
@@ -198,8 +253,10 @@ export function resolveUnclaimedItemState(
 
 	const anchorSpec = replaces.length > 0 ? resolveBuiltInItem(replaces[0], config) : undefined;
 
-	let slot: VisibleFooterSlot;
-	if (override?.slot && isVisibleSlot(override.slot)) {
+	let slot: LayoutSlot;
+	if (override?.place) {
+		slot = layoutSlot(override.place);
+	} else if (override?.slot && isVisibleSlot(override.slot)) {
 		slot = override.slot;
 	} else if (anchorSpec) {
 		slot = anchorSpec.slot;
@@ -240,7 +297,10 @@ export function compactBuiltInConfig(
 		if (raw.enabled !== undefined && raw.enabled !== true) {
 			entry.enabled = raw.enabled;
 		}
-		if (raw.slot !== undefined && raw.slot !== def.slot) {
+		if (raw.place) {
+			if (layoutSlot(raw.place) !== def.slot) entry.place = raw.place;
+		}
+		else if (raw.slot !== undefined && raw.slot !== def.slot) {
 			entry.slot = raw.slot;
 		}
 		if (raw.order !== undefined && raw.order !== def.order) {
@@ -301,6 +361,15 @@ function parseSlotItemFields(
 			warnings.push(`${label}.slot: expected one of ${VISIBLE_FOOTER_SLOTS.join(", ")}`);
 		}
 	}
+	if ("place" in value) {
+		const place = normalizePlace(value.place);
+		if (place) {
+			parsed.place = place;
+			delete parsed.slot;
+		} else {
+			warnings.push(`${label}.place: expected { row: name, side: "left" | "right" }`);
+		}
+	}
 	if ("order" in value) {
 		if (typeof value.order === "number" && Number.isFinite(value.order)) {
 			parsed.order = value.order;
@@ -317,7 +386,7 @@ function parseBuiltInEntry(
 	warnings: string[],
 ): SlotItemConfig | undefined {
 	if (!isRecord(value)) {
-		warnings.push(`${label}: expected object { enabled?, slot?, order? }`);
+		warnings.push(`${label}: expected object { enabled?, slot?, place?, order? }`);
 		return undefined;
 	}
 	return parseSlotItemFields(value, label, warnings);
@@ -334,6 +403,10 @@ function parseItemConfig(
 	}
 
 	const item: FooterItemConfig = parseSlotItemFields(value, label, warnings);
+	if ("truncate" in value) {
+		if (typeof value.truncate === "boolean") item.truncate = value.truncate;
+		else warnings.push(`${label}.truncate: expected boolean`);
+	}
 
 	if ("color" in value) {
 		if (typeof value.color === "string" && value.color.trim().length > 0) {
@@ -407,6 +480,32 @@ function applyPartialConfig(
 		}
 	}
 
+	if ("rows" in raw) {
+		if (!isRecord(raw.rows)) {
+			warnings.push(`${sourceLabel}.rows: expected object`);
+		} else {
+			for (const [name, row] of Object.entries(raw.rows)) {
+				const label = `${sourceLabel}.rows.${name}`;
+				if (!validRowName(name) || !isRecord(row)) {
+					warnings.push(`${label}: expected a valid row name and object`);
+					continue;
+				}
+				const rows = target.rows ??= {};
+				const options: FooterRowConfig = Object.hasOwn(rows, name) ? rows[name] : {};
+				if ("order" in row) {
+					if (typeof row.order === "number" && Number.isFinite(row.order)) options.order = row.order;
+					else warnings.push(`${label}.order: expected finite number`);
+				}
+				if ("overflow" in row) {
+					if (row.overflow === "clip" || row.overflow === "wrap") options.overflow = row.overflow;
+					else warnings.push(`${label}.overflow: expected clip or wrap`);
+				}
+				rows[name] = options;
+				if (overridesOut) (overridesOut.rows ??= {})[name] = { ...options };
+			}
+		}
+	}
+
 	if ("builtIn" in raw) {
 		if (isRecord(raw.builtIn)) {
 			for (const [key, entryValue] of Object.entries(raw.builtIn)) {
@@ -419,10 +518,7 @@ function applyPartialConfig(
 				}
 				const parsed = parseBuiltInEntry(entryValue, `${sourceLabel}.builtIn.${key}`, warnings);
 				if (parsed) {
-					target.builtIn[key] = {
-						...target.builtIn[key],
-						...parsed,
-					};
+					target.builtIn[key] = mergePlacement(target.builtIn[key], parsed);
 					if (overridesOut) {
 						overridesOut.builtIn[key] = { ...parsed };
 					}
@@ -439,10 +535,7 @@ function applyPartialConfig(
 				if (isReservedKey(itemKey) || itemKey.trim().length === 0) continue;
 				const parsed = parseItemConfig(itemValue, `${sourceLabel}.items.${itemKey}`, warnings);
 				if (parsed) {
-					target.items[itemKey] = {
-						...target.items[itemKey],
-						...parsed,
-					};
+					target.items[itemKey] = mergePlacement(target.items[itemKey], parsed);
 					if (overridesOut) {
 						overridesOut.items[itemKey] = { ...parsed };
 					}
@@ -556,6 +649,7 @@ export function saveUserFooterConfig(
 	const sanitized: CustomFooterConfig = {
 		enabled: config.enabled,
 		defaultStatusSlot: config.defaultStatusSlot,
+		...(config.rows ? { rows: config.rows } : {}),
 		builtIn: compactBuiltInConfig(config.builtIn),
 		items: config.items,
 	};

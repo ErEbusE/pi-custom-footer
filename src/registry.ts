@@ -13,6 +13,7 @@ import type {
 	FooterColor,
 	FooterItemRegistration,
 	FooterItemUpdate,
+	FooterPlace,
 	FooterSlot,
 	ResolvedFooterItem,
 	StatusRouteConfig,
@@ -131,6 +132,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function validRowName(name: unknown): name is string {
+	return typeof name === "string" && /^[a-zA-Z0-9_-]+$/.test(name) &&
+		name !== "__proto__" && name !== "constructor" && name !== "prototype";
+}
+
+export function normalizePlace(value: unknown): FooterPlace | undefined {
+	if (!isRecord(value) || !validRowName(value.row)) return undefined;
+	if (value.side !== "left" && value.side !== "right") return undefined;
+	return Object.freeze({ row: value.row, side: value.side });
+}
+
 type StoredItem = {
 	item: ResolvedFooterItem;
 	generation: number;
@@ -184,7 +196,10 @@ export class FooterRegistry implements CustomFooterApi {
 		const defaultSlot: FooterSlot =
 			replaces.length > 0 ? defaultSlotForBuiltInTag(replaces[0]) : "stats";
 
+		const place = normalizePlace(registration.place);
 		const resolved: ResolvedFooterItem = {
+			...(place ? { place } : {}),
+			...(typeof registration.truncate === "boolean" ? { truncate: registration.truncate } : {}),
 			id,
 			slot: slotExplicit ? registration.slot! : defaultSlot,
 			slotExplicit,
@@ -279,8 +294,15 @@ export class FooterRegistry implements CustomFooterApi {
 			slot = replaces.length > 0 ? defaultSlotForBuiltInTag(replaces[0]) : "stats";
 		}
 
+		// Legacy slot updates replace a named location; unrelated patches retain it.
+		let place = isValidSlot(patch.slot) ? undefined : existing.place;
+		if (patch.place === undefined && "place" in patch) place = undefined;
+		else place = normalizePlace(patch.place) ?? place;
+
 		const updated: ResolvedFooterItem = {
 			...existing,
+			...(typeof patch.truncate === "boolean" ? { truncate: patch.truncate } : {}),
+			place,
 			slot,
 			slotExplicit,
 			statusKey,
@@ -331,13 +353,16 @@ export class FooterRegistry implements CustomFooterApi {
 		const normalizedReplaces =
 			isRecord(route) && "replaces" in route ? normalizeReplaces(route.replaces) : [];
 
+		const place = isRecord(route) ? normalizePlace(route.place) : undefined;
 		const options: StatusRouteConfig =
 			typeof route === "string"
 				? { slot: normalizeSlot(route, "stats") }
 				: isRecord(route)
 					? {
 							...(typeof route.enabled === "boolean" ? { enabled: route.enabled } : {}),
-							...(isValidSlot(route.slot) ? { slot: route.slot } : {}),
+							...(typeof route.truncate === "boolean" ? { truncate: route.truncate } : {}),
+							...(place ? { place } : {}),
+							...(!place && isValidSlot(route.slot) ? { slot: route.slot } : {}),
 							...(typeof route.order === "number" && Number.isFinite(route.order)
 								? { order: route.order }
 								: {}),

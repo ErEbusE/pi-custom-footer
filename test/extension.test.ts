@@ -97,7 +97,10 @@ function createMockHarness(options: {
 }) {
 	const handlers = new Map<string, Array<(event: any, ctx: any) => void>>();
 	const bus = new Map<string, Set<(data: unknown) => void>>();
-	const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+	const commands = new Map<string, {
+		handler: (args: string, ctx: any) => Promise<void>;
+		getArgumentCompletions?: (prefix: string) => { value: string; label: string }[];
+	}>();
 
 	const setFooterCalls: Array<unknown> = [];
 	const customOptionsCalls: Array<unknown> = [];
@@ -187,7 +190,7 @@ function createMockHarness(options: {
 			list.push(cb);
 			handlers.set(event, list);
 		},
-		registerCommand(name: string, spec: { handler: (args: string, ctx: any) => Promise<void> }) {
+		registerCommand(name: string, spec: NonNullable<ReturnType<typeof commands.get>>) {
 			commands.set(name, spec);
 		},
 		appendUsage(record: { kind: string; provider: string; model: string; usage: any; note?: string }) {
@@ -218,6 +221,7 @@ function createMockHarness(options: {
 		setFooterCalls,
 		customOptionsCalls,
 		getRenderRequests: () => renderRequests,
+		getCompletions: (prefix: string) => commands.get("custom-footer")?.getArgumentCompletions?.(prefix),
 		emitLifecycle(event: string, payload: any = {}) {
 			for (const cb of handlers.get(event) ?? []) cb(payload, ctx);
 		},
@@ -335,6 +339,8 @@ test("/custom-footer supports toggle, status, reload, and help with clean CLI su
 		await h.runCommand("custom-footer", "status");
 		const statusText = h.notifications.at(-1)?.text ?? "";
 		assert.ok(statusText.includes("cost: slot=top, order=40"));
+		assert.ok(statusText.includes("stats: order=20, overflow=wrap"));
+		assert.deepEqual(h.getCompletions("re"), [{ value: "reload", label: "reload" }]);
 		assert.ok(statusText.includes("output-speed: slot=stats, order=55"));
 
 		// help lists only the streamlined commands
@@ -513,6 +519,38 @@ test("reconciles live ctx.model and ctx.thinkingLevel refreshes without model_se
 		assert.ok(eventOnlyLines[1].includes("gpt-6.3-astra • high"));
 
 		comp.dispose();
+		h.emitLifecycle("session_shutdown");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("/custom-footer ui reset drops user overrides hidden by trusted project rules", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-cf-reset-"));
+	try {
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "proj");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		const target = join(agentDir, "custom-footer.json");
+		const project = join(cwd, ".pi", "custom-footer.json");
+		const row = { performance: { order: 25, overflow: "wrap" } };
+		writeFileSync(target, JSON.stringify({
+			defaultStatusSlot: "right",
+			builtIn: { cost: { slot: "top" } },
+			rows: row,
+			items: { old: { enabled: false, color: "accent" } },
+		}));
+		const source = JSON.stringify({ defaultStatusSlot: "status", builtIn: { cost: { slot: "stats" } } });
+		writeFileSync(project, source);
+		const h = createMockHarness({ cwd, customInputScript: ["r", "enter"] });
+		createCustomFooterExtension(h.pi, { agentDir, homeDir: root });
+		h.emitLifecycle("session_start");
+		await h.runCommand("custom-footer", "ui");
+		assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), {
+			builtIn: {}, rows: row, items: { old: { color: "accent" } },
+		});
+		assert.equal(readFileSync(project, "utf8"), source);
 		h.emitLifecycle("session_shutdown");
 	} finally {
 		rmSync(root, { recursive: true, force: true });

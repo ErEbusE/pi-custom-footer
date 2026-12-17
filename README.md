@@ -10,9 +10,9 @@
 
 ## 核心特性
 
-- **全要素统一插槽与排序模型**：13 个内置字段、第三方注册项（`registerFooterItem` / `pi.events`）与原生 `ctx.ui.setStatus()` 项共享同一套 `slot`（`top` / `stats` / `right` / `status`）与 `order` 排序管线，支持任意跨插槽移动与同槽混排。
-- **上下文自适应原生排版**：默认呈现与 Pi 原生页脚一致；内置项跨槽移动后自动适配同槽上下文（如 `thinking` 仅在同槽且位于 `model` 之后时添加 `• `，`sessionName` 仅在 `top` 且前面有内容时添加 `• `，`provider` 在 `right` 槽保留动态宽度避让而在其他槽直接展示）。
-- **所见即所得 TUI 配置面板**：通过 `/custom-footer ui` 按 `top` / `stats` / `right` / `status` 四个槽位实时分组预览，支持 `←/→` 同槽混排调序、`+/-` 跨槽移动、`Space` 独立开关（保留槽位记忆）。
+- **全要素统一插槽与排序模型**：13 个内置字段、第三方注册项（`registerFooterItem` / `pi.events`）与原生 `ctx.ui.setStatus()` 项共享同一套行、侧与 `order` 排序管线，兼容 `slot`（`top` / `stats` / `right` / `status`），支持任意跨插槽移动与同槽混排。
+- **上下文自适应原生排版**：默认呈现与 Pi 原生页脚一致；内置项跨槽移动后自动适配同槽上下文（如 `thinking` 仅在同槽且位于 `model` 之后时添加 `• `，`sessionName` 仅在 `top` 且前面有内容时添加 `• `，`provider` 在任一行右侧动态避让，在左侧直接展示）。
+- **所见即所得 TUI 配置面板**：通过 `/custom-footer ui` 按 `top` / `stats` / `right` / `status` 和自定义行的左右位置实时分组预览，支持 `←/→` 同槽混排调序、`+/-` 跨槽移动、`Space` 独立开关（保留槽位记忆）。
 - **三种插件接入方式**：
   1. **原生 `ctx.ui.setStatus(key, text)`**：零代码耦合，通过 `/custom-footer ui` 或 `custom-footer.json` 的 `items` 自由配置槽位、顺序与样式。
   2. **零依赖事件总线**：通过 Pi 原生 `pi.events` 发送事件，无需在插件 `package.json` 中添加依赖。
@@ -39,11 +39,39 @@
 | `right` | 统计区最后一行右侧（自适应避让） | `provider`(10)、`model`(20)、`thinking`(30) | `dim` |
 | `status` | 最底部独立状态行（超出宽度自动截断） | 无（默认承接未单独配置的 `setStatus` 项） | `auto`（保持原样） |
 
-- **可见性与槽位正交**：每个项通过 `enabled: boolean` 控制显示/隐藏，通过 `slot` 指定 4 个可见插槽之一；临时关闭某项不会丢失它原本的槽位与顺序。
+- **可见性与槽位正交**：每个项通过 `enabled: boolean` 控制显示/隐藏，通过 `slot` 指定原有插槽或用 `place` 指定行及左右侧；临时关闭某项不会丢失它原本的槽位与顺序。
 - **统一 `order` 混排**：同一插槽内的所有内置项与扩展项按 `order` 升序排列（数值越小越靠前）。例如将插件设为 `slot: "stats", order: 55` 即可精准插入 `cacheHitRate`(50) 与 `cost`(60) 之间；设为负数（如 `-10`）则排在所有默认内置项之前。
 - **`defaultStatusSlot`**：除 4 个可见插槽外，还额外支持 `"hidden"`（默认隐藏未单独配置的 `setStatus` 状态项）。
 
 ---
+
+### 命名行与左右侧
+
+旧配置和 v1 注册接口可直接使用，无需重写文件。四个旧插槽分别是 `top.left`、`stats.left`、`stats.right`、`status.left` 的别名。三行默认顺序为 10、20、30；`stats` 默认允许左侧换行，另两行默认截断。每行的左右侧独立按 `order` 排序。
+
+例如把一个插件的四个显示项放在同一行、分居两侧，并默认关闭平均 TTFT：
+
+```json
+{
+  "rows": {
+    "performance": { "order": 25, "overflow": "wrap" }
+  },
+  "items": {
+    "pi-token-speed:rate.live": { "place": { "row": "performance", "side": "left" }, "order": 10 },
+    "pi-token-speed:rate.avg": { "place": { "row": "performance", "side": "left" }, "order": 20 },
+    "pi-token-speed:ttft": { "place": { "row": "performance", "side": "right" }, "order": 10 },
+    "pi-token-speed:ttft.avg": { "place": { "row": "performance", "side": "right" }, "order": 20, "enabled": false }
+  }
+}
+```
+
+这些 ID 需由支持分项模式的 `pi-token-speed` 注册（`/token-speed split`）。配置本身不会创建数据或占用空行。其他插件可用同一方式分别注册多个 ID、共用一个 `source`，让每个 `render` 只读取一次采集得到的共享快照。不要返回四个字符串组成的数组来代替四个注册项：它仍是一个整体。若还需原生回退，保留一次 `setStatus`，只由一个注册项绑定该 `statusKey`。
+
+- 行名由英文字母、数字、下划线、连字符组成，保留键除外。引用未声明的行会自动创建默认行（`order: 100`、`overflow: "clip"`）；同序行按名称排列，空行不输出。
+- `clip` 将左侧截成一行，`wrap` 优先按完整项换行，只有自身比整行更宽的项才拆开。左右都有内容时至少留两列。右侧通常只用末行余量，空间不足先去掉内置 provider，再裁普通标签；显式 `truncate: false` 的项放不下就省略，不截掉数值单位。
+- 对右侧内置 `model` / `thinking` 保底：`wrap` 行先尝试把末尾的完整左项移到下一行与模型并排，仍放不下时模型区单独右对齐，不拆碎左项；其他右侧项目不会自己触发换行。`clip` 行遇到长路径或分支会预算给模型区，尽量保留目录尾、分支前缀和思考等级。极窄下模型名可缩写。
+- `place` 可用于 `builtIn`、`items`、注册、更新及 `routeStatus`；同一层指定两者时 `place` 优先。高优先级的 `slot` 或 `place` 会整体取代低优先级的位置；`enabled` 与位置独立。
+- 在 JSON 中创建行、设置行序及溢出策略。运行 `/custom-footer reload` 后，`/custom-footer ui` 可在这些行的左右侧之间移动、调序、开关各项。要让空的 `top.right` 或 `status.right` 也参与切换，可声明 `"rows": { "top": {}, "status": {} }`。没有新配置时保留原来的四槽切换顺序。面板显示行序和溢出策略，重置仅清除用户文件里的位置、顺序和显示开关，不删除 JSON 声明的行或样式。项目固定的行、位置和排序在面板中不会写回全局；要改它们请编辑项目配置。
 
 ## 安装与快速开始
 
@@ -72,7 +100,7 @@
 
 - **↑ / ↓**（或 `k` / `j`、`PageUp` / `PageDown`）：在 4 个槽位分组间移动光标（自动跳过分组标题）。
 - **← / →**（或 `h` / `l`、`Shift+↑/↓`）：在当前插槽内左移/右移选中项，内置项与扩展项可直接混排互换位置（选中 `defaultStatusSlot` 时也会顺手循环切换默认槽位）。
-- **- / +**（也支持 `=`、`[` / `]`）：将当前选中的内置项或扩展项在 `top` / `stats` / `right` / `status` 间移动（光标自动跟随，并追加至目标槽末尾）；选中 `defaultStatusSlot` 时在 5 个值（含 `hidden`）间循环。
+- **- / +**（也支持 `=`、`[` / `]`）：将当前选中的内置项或扩展项在可用的行与侧之间移动（光标自动跟随，并追加至目标槽末尾）；选中 `defaultStatusSlot` 时在 5 个值（含 `hidden`）间循环。
 - **Space**：开关当前项的 `[ON]` / `[OFF]`（保留当前槽位与顺序）。
 - **r**：恢复默认配置。
 - **Enter / Esc**（或 `q`）：保存配置到用户全局 `custom-footer.json`，或取消并还原实时预览。
@@ -85,7 +113,7 @@
 
 ### 方式一：原生 `ctx.ui.setStatus`（零耦合，最高兼容性）
 
-扩展仅需照常调用 Pi 原生 `ctx.ui.setStatus(key, text)`。用户可通过 `/custom-footer ui` 或 `custom-footer.json` 的 `items` 自行决定该状态显示在 `top`、`stats`、`right` 还是 `status` 及具体顺序。
+扩展仅需照常调用 Pi 原生 `ctx.ui.setStatus(key, text)`。用户可通过 `/custom-footer ui` 或 `custom-footer.json` 的 `items` 自行决定该状态显示在哪一行、哪一侧及具体顺序。
 
 ### 方式二：`pi.events` 事件总线（零依赖，推荐）
 
@@ -205,6 +233,8 @@ const unroute = api?.routeStatus("my-status-key", {
 | `id` | `string` | **必填** | 页脚项唯一标识（重复注册同 `id` 会执行 upsert 并保留原顺序序号） |
 | `slot` | `FooterSlot` | `replaces` 锚点生效槽或 `"stats"` | 目标插槽：`"top" \| "stats" \| "right" \| "status" \| "hidden"` |
 | `statusKey` | `string` | `undefined` | 绑定的 `ctx.ui.setStatus(key, text)` 键名 |
+| `place` | `FooterPlace` | `undefined` | 命名位置，例：`{ row: "performance", side: "right" }`，优先于 `slot` |
+| `truncate` | `boolean` | `true` | 右侧空间不足时是否允许裁切；数值和单位不可分时设为 `false` |
 | `order` | `number` | `100` | 插槽内排序权重（数值越小越靠前） |
 | `text` | `string` | `undefined` | 静态文本或回退文本（当未提供 `render` 且 `statusKey` 无值时使用） |
 | `render` | `(ctx: FooterRenderContext) => string \| string[] \| undefined \| null` | `undefined` | 每次页脚渲染时调用的动态渲染函数 |
@@ -213,7 +243,7 @@ const unroute = api?.routeStatus("my-status-key", {
 | `prefix` | `string` | `""` | 仅在内容非空时附加在前面的前缀 |
 | `suffix` | `string` | `""` | 仅在内容非空时附加在后面的后缀 |
 | `visible` | `boolean` | `true` | 是否显示（设为 `false` 可在不注销的情况下临时隐藏） |
-| `replaces` | `BuiltInTag \| BuiltInTag[]` | `undefined` | 在输出非空时原位替换内置项；未显式指定 `slot` 时自动**跟随**首个被替换 tag 当前生效的插槽与位置；输出为空时自动回退显示原生项 |
+| `replaces` | `BuiltInTag \| BuiltInTag[]` | `undefined` | 在输出非空时原位替换内置项；未显式指定 `slot` 或 `place` 时自动**跟随**首个被替换 tag 当前生效的插槽与位置；输出为空时自动回退显示原生项 |
 | `source` | `string` | `undefined` | 所属插件标识，便于诊断及通过 `unregisterSource(source)` 批量清理 |
 
 **内置页脚 Tag (`BuiltInTag` / `BUILT_IN_TAGS`)：**
@@ -294,8 +324,9 @@ pi.events.emit("custom-footer:register", {
 
 - `enabled` (`boolean`, 默认 `true`)：是否默认启用自定义页脚。
 - `defaultStatusSlot` (`FooterSlot`, 默认 `"status"`)：未被任何注册项或 `items` 覆盖认领的 `ctx.ui.setStatus(key, text)` 默认放入哪个插槽（支持 `"top" | "stats" | "right" | "status" | "hidden"`）。
-- `builtIn` (`Partial<Record<BuiltInTag, SlotItemConfig>>`)：按内置项 tag 覆盖 `{ enabled?, slot?, order? }`，其中 `slot` 为可见插槽（`"top" | "stats" | "right" | "status"`）。
-- `items` (`Record<string, FooterItemConfig>`)：按注册项 `id` 或原生 `setStatus` 的 `key` 覆盖 `{ enabled?, slot?, order?, color?, preserveAnsi?, prefix?, suffix?, replaces? }`。
+- `rows` (`Record<string, FooterRowConfig>`)：按行名覆盖 `{ order?, overflow? }`，详见上方“命名行与左右侧”。
+- `builtIn` (`Partial<Record<BuiltInTag, SlotItemConfig>>`)：按内置项 tag 覆盖 `{ enabled?, slot?, place?, order? }`，其中 `slot` 为可见插槽（`"top" | "stats" | "right" | "status"`）。
+- `items` (`Record<string, FooterItemConfig>`)：按注册项 `id` 或原生 `setStatus` 的 `key` 覆盖 `{ enabled?, slot?, place?, order?, truncate?, color?, preserveAnsi?, prefix?, suffix?, replaces? }`。
 
 ---
 
